@@ -280,14 +280,15 @@ test('reported wind projects cloud and fog drift in the direction of the facing 
   }
 });
 
-test('local clock moves sunlight and dimmer moonlight from east to west', t => {
+test('the clock moves light along the shared arc and back overnight', t => {
   const [morning, noon, evening] = [8, 12, 16].map(hour => orbit(hour));
   const [moonrise, midnight, moonset] = [20, 0, 4].map(hour => orbit(hour));
   for (const [early, high, late] of [[morning, noon, evening], [moonrise, midnight, moonset]]) {
-    assert.ok(early.x < high.x && high.x < late.x);
     assert.ok(high.y < early.y && high.y < late.y);
     assert.ok(early.intensity > 0 && late.intensity > 0);
   }
+  assert.ok(morning.x < noon.x && noon.x < evening.x);
+  assert.ok(moonrise.x > midnight.x && midnight.x > moonset.x);
   assert.ok(midnight.intensity < noon.intensity);
   assert.equal(orbit(12, 'north').intensity, 0);
   assert.ok(orbit(8, 'east').intensity > orbit(8, 'west').intensity);
@@ -334,19 +335,23 @@ test('clear and cloudy rays move more slowly at night and pause for reduced moti
   }
 });
 
-test('clear and cloudy skies render cooler, dimmer moonbeams on the same material', t => {
+test('clear and cloudy skies render cooler, dimmer moonbeams from the same position', t => {
   for (const effect of ['clear', 'clouds']) {
     const { object, sheet, uniforms, update } = atmosphereFixture(t, effect);
-    const { glow, lightColor, origin, scattering } = uniforms;
+    const { axis, glow, lightColor, origin, scattering } = uniforms;
     const material = sheet.material;
-    const sun = orbit(12), moon = orbit(0);
+    const time = new Date(2026, 10, 24, 10);
+    const sun = windowLightOrbit('south', time, 'light');
+    const moon = windowLightOrbit('south', time, 'dark');
     const exposure = () => ({ glow: glow.value, scattering: scattering.value, color: lightColor.value.toArray() });
     update(0, { light: sun });
     const sunlight = exposure();
+    const sunlightOrigin = origin.value.toArray(), sunlightAxis = axis.value.toArray();
 
     update(0, { light: moon });
     const moonlight = exposure();
-    assert.deepEqual(origin.value.toArray(), [moon.x / 100, moon.y / 100]);
+    assert.deepEqual(origin.value.toArray(), sunlightOrigin);
+    assert.deepEqual(axis.value.toArray(), sunlightAxis);
     assert.ok(moonlight.glow > 0 && moonlight.glow < sunlight.glow);
     assert.ok(moonlight.scattering > 0 && moonlight.scattering < sunlight.scattering);
     const [red, , blue] = moonlight.color;

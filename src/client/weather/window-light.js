@@ -22,17 +22,16 @@ export function windowLightOrbit(facing, time, scheme, dayStart, nightStart) {
   const sinceDawn = (now - dawn + minutesPerDay) % minutesPerDay;
   const inDay = sinceDawn < dayLength;
   const day = scheme === 'light' || (scheme !== 'dark' && inDay);
-  const phase = inDay ? sinceDawn / dayLength : (sinceDawn - dayLength) / (minutesPerDay - dayLength);
-  // A theme that stays active outside its scheduled interval follows the arc back to its start.
-  const progress = day === inDay ? phase : 1 - phase;
-  const rise = Math.sin(Math.PI * progress);
-  const altitude = day ? rise : .24 + .40 * rise;
-  const bearing = relativeBearing(day ? 90 + 180 * progress : 110 + 152 * progress, facing);
+  // Retrace the same arc overnight so a theme change keeps the light in place.
+  const progress = inDay ? sinceDawn / dayLength : (minutesPerDay - sinceDawn) / (minutesPerDay - dayLength);
+  const altitude = Math.sin(Math.PI * progress);
+  const bearing = relativeBearing(90 + 180 * progress, facing);
   const exposure = Math.max(0, (Math.cos(bearing) + .2) / 1.2);
+  const lightLevel = day ? altitude : .24 + .40 * altitude;
   return {
     day, altitude,
-    x: 50 + (day ? 50 : 42) * Math.sin(bearing),
-    y: day ? 23 - 31 * altitude : 27 - 24 * altitude,
-    intensity: exposure * Math.min(1, altitude * 10) * (.48 + .52 * altitude) * (day ? 1 : .52),
+    x: 50 + 50 * Math.sin(bearing),
+    y: 23 - 31 * altitude,
+    intensity: exposure * Math.min(1, lightLevel * 10) * (.48 + .52 * lightLevel) * (day ? 1 : .52),
   };
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { windowLightOrbit } from '../src/client/weather/window-light.js';
+import { FACING_BEARINGS, windowLightOrbit } from '../src/client/weather/window-light.js';
 
 const at = (hour, minute = 0, date = 24) => new Date(2026, 10, date, hour, minute);
 
@@ -20,13 +20,14 @@ test('the moon follows the scheduled night through midnight', () => {
     at(21, 15), at(23, 59), at(0, 0, 25), at(2, 53, 25), at(8, 30, 25),
   ].map(moon);
 
-  assert.ok(rise.x < beforeMidnight.x && beforeMidnight.x < midnight.x);
-  assert.ok(midnight.x < peak.x && peak.x < set.x);
+  assert.ok(rise.x > beforeMidnight.x && beforeMidnight.x > midnight.x);
+  assert.ok(midnight.x > peak.x && peak.x > set.x);
   assert.ok(Math.hypot(midnight.x - beforeMidnight.x, midnight.y - beforeMidnight.y) < 1);
   assert.ok(peak.y < midnight.y && peak.y < set.y);
   assert.ok(peak.altitude > moon(at(2, 15, 25)).altitude);
   assert.ok(peak.altitude > moon(at(3, 30, 25)).altitude);
-  assert.ok([rise, midnight, peak, set].every(light => !light.day && light.y > 0 && light.intensity > 0));
+  assert.ok(peak.y < 0);
+  assert.ok([rise, midnight, peak, set].every(light => !light.day && light.intensity > 0));
 });
 
 test('daylight can span midnight in a custom schedule', () => {
@@ -34,21 +35,30 @@ test('daylight can span midnight in a custom schedule', () => {
   assert.equal(orbit(at(23), 'light').day, true);
   assert.equal(orbit(at(2), 'light').day, true);
   assert.ok(orbit(at(23), 'light').x < orbit(at(2), 'light').x);
-  assert.ok(orbit(at(9), 'dark').x < orbit(at(18), 'dark').x);
+  assert.ok(orbit(at(9), 'dark').x > orbit(at(18), 'dark').x);
   assert.ok(orbit(at(14), 'dark').altitude > orbit(at(12), 'dark').altitude);
 });
 
-test('manual schemes have distinct positions and stay continuous across the clock boundaries', () => {
+test('manual schemes share positions for every facing and stay continuous across the clock boundaries', () => {
   const orbit = (date, scheme) => windowLightOrbit('south', date, scheme);
   const sun = orbit(at(12), 'light');
   const moon = orbit(at(12), 'dark');
 
   assert.equal(sun.day, true);
   assert.equal(moon.day, false);
-  assert.ok(moon.x > 0 && moon.x < 100 && moon.y > 0 && moon.y < 100);
-  assert.ok(moon.y > sun.y && moon.altitude < sun.altitude);
   assert.ok(moon.intensity > 0 && moon.intensity < sun.intensity);
   assert.ok(orbit(at(0), 'light').intensity > 0);
+
+  const position = ({ x, y, altitude }) => [x, y, altitude];
+  for (const facing of Object.keys(FACING_BEARINGS)) {
+    for (const schedule of [[], ['08:30', '21:15'], ['20:30', '07:15']]) {
+      for (const hour of [0, 4, 6, 9, 12, 15, 18, 21]) {
+        const time = at(hour, 15);
+        assert.deepEqual(position(windowLightOrbit(facing, time, 'dark', ...schedule)),
+          position(windowLightOrbit(facing, time, 'light', ...schedule)));
+      }
+    }
+  }
 
   for (const scheme of ['dark', 'light']) {
     for (const hour of [6, 18]) {
@@ -66,8 +76,8 @@ test('manual schemes have distinct positions and stay continuous across the cloc
 
 test('moonlight exposure follows the direction of the window', () => {
   const orbit = (hour, facing) => windowLightOrbit(facing, at(hour), 'dark');
-  assert.ok(orbit(20, 'east').intensity > orbit(20, 'west').intensity);
-  assert.ok(orbit(4, 'west').intensity > orbit(4, 'east').intensity);
+  assert.ok(orbit(20, 'west').intensity > orbit(20, 'east').intensity);
+  assert.ok(orbit(4, 'east').intensity > orbit(4, 'west').intensity);
   assert.ok(orbit(0, 'south').intensity > 0);
   assert.equal(orbit(0, 'north').intensity, 0);
 });
