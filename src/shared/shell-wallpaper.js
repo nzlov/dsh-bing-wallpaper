@@ -8,6 +8,7 @@ html[data-windows-titlebar] ${frame},
 ${frame} > div:has(> div > [data-slot="main"]),
 ${frame} > :is([data-rightbar-col],[data-shell-bottom]),
 ${body} [data-slot="main.conversation"] > [data-phase]{background-color:transparent}
+${body} [data-conversation-content][data-content-phase="active"] [data-composer-seat]{background:none}
 ` };
 }
 
