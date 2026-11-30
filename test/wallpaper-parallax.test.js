@@ -285,6 +285,12 @@ test('iframe pointer movement drives the shared wallpaper across insertion, navi
       pointermove(clientX, clientY) {
         this.dispatchEvent(Object.assign(new Event('pointermove'), { clientX, clientY }));
       },
+      pointerleave(pointerType = 'mouse') {
+        const event = new Event('pointerleave');
+        Object.assign(event, { pointerType });
+        Object.defineProperty(event, 'target', { value: this.documentElement });
+        this.dispatchEvent(event);
+      },
     });
   }
   const top = frameDocument();
@@ -317,6 +323,27 @@ test('iframe pointer movement drives the shared wallpaper across insertion, navi
   assert.ok(h.flushFrames() > 0);
   assert.deepEqual(h.uniforms.get('u_offset'), [(1040 / 1280 - 0.5) * 2, (700 / 900 - 0.5) * 2]);
 
+  nested.pointerleave();
+  child.pointerleave();
+  assert.equal(h.flushFrames(), 0, 'crossing iframe boundaries keeps the last position until the next pointermove');
+
+  top.hasFocus = () => true;
+  for (const frame of [tile, foreign]) {
+    top.activeElement = frame;
+    h.listeners.get('window:blur')();
+    assert.equal(h.flushFrames(), 0, 'focusing an iframe keeps the wallpaper position');
+  }
+  top.hasFocus = () => false;
+  h.listeners.get('window:blur')();
+  assert.ok(h.flushFrames() > 0);
+  assert.deepEqual(h.uniforms.get('u_offset'), [0, 0]);
+
+  nested.pointermove(96, 76);
+  h.flushFrames();
+  nested.pointerleave('touch');
+  assert.ok(h.flushFrames() > 0);
+  assert.deepEqual(h.uniforms.get('u_offset'), [0, 0]);
+
   const reloaded = frameDocument();
   tile.contentDocument = reloaded;
   h.listeners.get('document:load')({ target: tile });
@@ -325,6 +352,10 @@ test('iframe pointer movement drives the shared wallpaper across insertion, navi
   reloaded.pointermove(98, 98);
   assert.ok(h.flushFrames() > 0);
   assert.deepEqual(h.uniforms.get('u_offset'), [(1000 / 1280 - 0.5) * 2, (700 / 900 - 0.5) * 2]);
+
+  h.listeners.get('html:pointerleave')();
+  assert.ok(h.flushFrames() > 0);
+  assert.deepEqual(h.uniforms.get('u_offset'), [0, 0]);
 
   top.iframes.pop();
   observers.get(top)([{ addedNodes: [], removedNodes: [tile] }]);

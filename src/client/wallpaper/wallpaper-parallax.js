@@ -82,7 +82,8 @@ function observeFramePointers(document, window, onMove, onLeave) {
       });
     };
     const leave = event => {
-      if (event.target === child.documentElement) onLeave();
+      // A touch can end inside the iframe without a leave event in the outer document.
+      if (event.pointerType === 'touch' && event.target === child.documentElement) onLeave();
     };
     child.addEventListener('pointermove', move, pointerOptions);
     child.addEventListener('pointerleave', leave, pointerOptions);
@@ -343,6 +344,12 @@ export function mountParallaxWallpaper({
 
   function onPointerLeave() { move(0, 0); }
 
+  function onWindowBlur() {
+    // Focusing an iframe blurs the outer window while focus stays on the page.
+    if (document.activeElement?.localName === 'iframe' && document.hasFocus()) return;
+    onPointerLeave();
+  }
+
   function onOrientation({ gamma, beta }) {
     if (!Number.isFinite(gamma) || !Number.isFinite(beta) || Date.now() - lastPointerTime < 500) return;
     gyroBase ??= { gamma, beta };
@@ -354,7 +361,7 @@ export function mountParallaxWallpaper({
 
   window.addEventListener('pointermove', onPointerMove, { passive: true, capture: true });
   root.addEventListener('pointerleave', onPointerLeave);
-  window.addEventListener('blur', onPointerLeave);
+  window.addEventListener('blur', onWindowBlur);
   window.addEventListener('deviceorientation', onOrientation, { passive: true });
   window.addEventListener('resize', onResize, { passive: true });
   media?.addEventListener?.('change', resumeOrPause);
@@ -375,7 +382,7 @@ export function mountParallaxWallpaper({
       lifetime.abort();
       window.removeEventListener('pointermove', onPointerMove, { capture: true });
       root.removeEventListener('pointerleave', onPointerLeave);
-      window.removeEventListener('blur', onPointerLeave);
+      window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('deviceorientation', onOrientation);
       window.removeEventListener('resize', onResize);
       media?.removeEventListener?.('change', resumeOrPause);
