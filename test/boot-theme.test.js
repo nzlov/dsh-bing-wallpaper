@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Script, runInNewContext } from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { BOOT_CACHE_KEY, BOOT_STYLE_ID, PREFERENCES_KEY, makeBootCache, bootThemeCSS, bootThemeInjection } from '../src/shared/boot-theme.js';
+import { SHELL_WALLPAPER_CSS } from '../src/shared/shell-wallpaper.js';
 import { MARKETPLACE_THEME_CSS } from '../src/client/compatibility.js';
 import { wallpaperFilters } from '../src/shared/wallpaper-filter.js';
 import { DEFAULTS, PALETTE_MODES, makeTokens, contrast, backgroundAlpha } from '../src/client/theme/palette.js';
@@ -106,14 +107,16 @@ test('wallpaper startup uses the same linear visibility as the live background',
   for (const strength of [-1, 101, NaN, Infinity, '28']) assert.equal(css({ ...settings, strength }), '');
 });
 
-test('every startup filter mode paints only a solid fallback beneath its image and visibility tint', () => {
+test('the splash reveals the document wallpaper that remains behind the session shell', () => {
   for (const filterMode of wallpaperFilters.modes) {
     const prefs = { ...settings, filterMode }, output = css(prefs);
     const container = output.slice(0, output.indexOf('}') + 1);
-    assert.match(container, /background-color:rgb\([^;]+\)!important;background-image:none!important;isolation:isolate/);
+    assert.match(container, /background-color:transparent!important;background-image:none!important;isolation:isolate/);
     assert.doesNotMatch(container, /url\(|position:/);
-    const picture = output.match(/\[data-dsh-boot\]::before\{([^}]+)\}/)?.[1];
-    const veil = output.match(/\[data-dsh-boot\]::after\{([^}]+)\}/)?.[1];
+    assert.match(output, /html\{background-color:rgb\(/);
+    assert.ok(output.includes(SHELL_WALLPAPER_CSS));
+    const picture = output.match(/html::before\{([^}]+)\}/)?.[1];
+    const veil = output.match(/html::after\{([^}]+)\}/)?.[1];
     assert.ok(picture.includes(`url("${imageUrl}")`));
     assert.ok(picture.includes('position:fixed'));
     assert.ok(picture.includes(`filter:${wallpaperFilters.effect(prefs)?.filter || 'none'}`));
@@ -132,8 +135,8 @@ test('untrusted colors cannot inject CSS, URLs or script text', () => {
 test('cached image URLs are optional, same-origin and restricted to accepted JPEG ids', () => {
   for (const url of ['https://evil.test/x', '//evil.test/x', 'blob:anything', 'data:image/png,abc', imageUrl + '&x=1', imageUrl + '#x', '/bing-daily-theme/api/image?id=OHR.%22_1920x1080.jpg', '";display:none', null]) {
     const output = css(settings, { ...cache(settings), imageUrl: url });
-    assert.match(output, /background-image:none!important/);
-    assert.ok(!output.includes('url('), String(url));
+    assert.match(output, /background-color:rgb\([^;]+\)!important;background-image:none!important/);
+    assert.doesNotMatch(output, /url\(|data-shell-overlay/, String(url));
   }
 });
 
@@ -152,14 +155,9 @@ test('market adapter pairs all four local roles without changing warning, media 
   }
 });
 
-test('main shell mount, not plugin apply or network success, removes the startup bridge', async () => {
+test('client keeps the startup cache synchronized with its palette', async () => {
   const source = await readFile(new URL('../src/client/client-main.js', import.meta.url), 'utf8');
-  const start = source.indexOf('function Wallpaper()'), end = source.indexOf('function Settings()', start);
-  const component = source.slice(start, end);
-  assert.match(component, /React\.useEffect\(\(\) => \{ document\.getElementById\(BOOT_STYLE_ID\)\?\.remove\(\); \}, \[\]\)/);
-  assert.ok(component.indexOf('React.useEffect') < component.indexOf('return null'));
-  assert.match(component, /s\.settings\.dynamic \? MARKETPLACE_THEME_CSS : ''/);
-  assert.equal((source.match(/document\.getElementById\(BOOT_STYLE_ID\)\?\.remove\(\)/g) || []).length, 2); // mount + plugin cleanup
+  assert.match(source, /s\.settings\.dynamic \? MARKETPLACE_THEME_CSS : ''/);
   assert.match(source, /localStorage\.removeItem\(BOOT_CACHE_KEY\)/);
   assert.match(source, /localStorage\.setItem\(BOOT_CACHE_KEY, JSON\.stringify\(makeBootCache/);
 });

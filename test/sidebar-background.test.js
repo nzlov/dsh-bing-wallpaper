@@ -266,7 +266,7 @@ test('sidebar settings render labelled controls, persist changes and leave wallp
   const fetch = t.mock.method(globalThis, 'fetch', async url => {
     if (fail) return new Response('', { status: 503 });
     assert.ok(url.includes('/api/daily'));
-    return Response.json({ market: 'zh-CN', imageUrl: '/bing-daily-theme/api/image?id=OHR.Test_ZH-CN123_1920x1080.jpg', date: '2026-11-20' });
+    return Response.json({ market: 'zh-CN', imageUrl: '/bing-daily-theme/api/image?id=OHR.Test_ZH-CN123_1920x1080.jpg', imagePalette: [92, 116, 132], date: '2026-11-20' });
   });
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter(child => child != null && child !== false) }),

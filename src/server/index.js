@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, SCENE_PATH, MARKET, RESOLUTION, isBingImageId, isBingMarket, isBingResolution } from './bing-source.js'
+import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, PALETTE_PATH, SCENE_PATH, MARKET, RESOLUTION, isBingImageId, isBingMarket, isBingResolution } from './bing-source.js'
 import { DEFAULT_SETTINGS_PATH } from '../shared/default-settings.js'
 import { createDefaultSettingsHandler } from './default-settings.js'
 import { bootThemeInjection } from '../shared/boot-theme.js'
@@ -38,7 +38,7 @@ function binaryResponse(request, bytes, type, maxAge, extraHeaders = {}) {
 }
 
 export const SHARP_ASSET_PATH = '/bing-daily-theme/assets/sharp-renderer.js'
-const RESOURCE_PATHS = { daily: DAILY_PATH, image: IMAGE_PATH, depth: DEPTH_PATH, scene: SCENE_PATH, sharpAsset: SHARP_ASSET_PATH }
+const RESOURCE_PATHS = { daily: DAILY_PATH, image: IMAGE_PATH, palette: PALETTE_PATH, depth: DEPTH_PATH, scene: SCENE_PATH, sharpAsset: SHARP_ASSET_PATH }
 const SOURCE_QUERY = ['market', 'resolution']
 const IMAGE_QUERY = [...SOURCE_QUERY, 'id']
 
@@ -90,7 +90,7 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
         return response(request, 503, { error: 'SHARP renderer unavailable' })
       }
     }
-    const allowedKeys = kind === 'daily' ? SOURCE_QUERY : kind === 'scene' ? [...IMAGE_QUERY, 'v'] : IMAGE_QUERY
+    const allowedKeys = kind === 'daily' ? [...SOURCE_QUERY, 'deferPalette'] : kind === 'scene' ? [...IMAGE_QUERY, 'v'] : IMAGE_QUERY
     if ([...url.searchParams.keys()].some(name => !allowedKeys.includes(name))
       || allowedKeys.some(name => url.searchParams.getAll(name).length > 1)) {
       return response(request, 400, { error: 'Invalid query' })
@@ -100,8 +100,10 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
     const resolution = url.searchParams.has('resolution') ? url.searchParams.get('resolution') : RESOLUTION
     if (!isBingResolution(resolution)) return response(request, 400, { error: 'Unsupported Bing resolution' })
     if (kind === 'daily') {
+      const deferPalette = url.searchParams.get('deferPalette')
+      if (deferPalette !== null && deferPalette !== '1') return response(request, 400, { error: 'Invalid palette mode' })
       try {
-        const metadata = await waitFor(source.daily(market, resolution), request.signal)
+        const metadata = await waitFor(source.daily(market, resolution, { deferPalette: deferPalette === '1' }), request.signal)
         return response(request, 200, {
           ...metadata,
           ...(depth?.available ? { parallaxAvailable: true } : {}),
@@ -116,6 +118,15 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
     if (!isBingImageId(id)) return response(request, 400, { error: 'Invalid Bing image ID' })
     const image = source.image(id, market, resolution)
     if (!image) return response(request, 404, { error: 'Image not cached; refresh daily metadata first' })
+    if (kind === 'palette') {
+      try {
+        const analysis = await waitFor(image.analysisPending ?? Promise.resolve(image.analysis), request.signal)
+        if (analysis?.imagePalette) return response(request, 200, analysis)
+      } catch {
+        if (request.signal.aborted) return response(request, 408, { error: 'Request cancelled' })
+      }
+      return response(request, 503, { error: 'Wallpaper palette unavailable' })
+    }
     if (kind === 'scene') {
       if (!sharp?.available) return response(request, 501, { error: 'SHARP must be configured on the server' })
       try {
@@ -147,6 +158,7 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
   return {
     daily: (request, peer) => serve(request, peer, 'daily'),
     image: (request, peer) => serve(request, peer, 'image'),
+    palette: (request, peer) => serve(request, peer, 'palette'),
     depth: (request, peer) => serve(request, peer, 'depth'),
     scene: (request, peer) => serve(request, peer, 'scene'),
     sharpAsset: (request, peer) => serve(request, peer, 'sharpAsset'),

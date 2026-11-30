@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { Script } from 'node:vm';
+import { runInNewContext } from 'node:vm';
 import { transform } from 'esbuild';
 import { createWallpaperFilters, wallpaperFilters as filters } from '../src/shared/wallpaper-filter.js';
 import { DEFAULTS, normalizeSettings, makeTokens } from '../src/client/theme/palette.js';
-import { bootThemeCSS, bootThemeInjection, makeBootCache } from '../src/shared/boot-theme.js';
+import { BOOT_CACHE_KEY, BOOT_STYLE_ID, PREFERENCES_KEY, bootThemeCSS, bootThemeInjection, makeBootCache } from '../src/shared/boot-theme.js';
 
 const read = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
 const photo = 'url("blob:https://example.test/test-image")';
@@ -69,13 +69,19 @@ test('startup keeps the same stored filter for both Follow themes and ignores un
   const day = new Date(2026, 10, 20, 12);
   const output = bootThemeCSS(settings, cache, day, false);
   assert.equal((output.match(/filter:blur\(17px\)/g) || []).length, 2);
-  assert.match(output, /body:not\(\[data-ds-dark-theme\]\) \[data-dsh-boot\]::before\{[^}]*position:fixed/);
-  assert.match(output, /body\[data-ds-dark-theme\] \[data-dsh-boot\]::after\{[^}]*background-image:/);
-  const standalone = new Script(`(prefs, cache, now) => (${bootThemeCSS.toString()})(prefs, cache, now, false, undefined, (${createWallpaperFilters.toString()})().css)`);
-  assert.equal(standalone.runInNewContext()(settings, cache, day), output);
-  assert.ok(bootThemeInjection().text.includes(createWallpaperFilters.toString()));
+  assert.match(output, /html:has\(> body:not\(\[data-ds-dark-theme\]\)\)::before\{[^}]*position:fixed/);
+  assert.match(output, /html:has\(> body\[data-ds-dark-theme\]\)::after\{[^}]*background-image:/);
+  const stored = { [PREFERENCES_KEY]: settings, [BOOT_CACHE_KEY]: cache };
+  const styles = [];
+  const injection = bootThemeInjection();
+  runInNewContext(injection.text, {
+    localStorage: { getItem: key => JSON.stringify(stored[key]) },
+    document: { getElementById: () => null, createElement: () => ({}), head: { append: style => styles.push(style) } },
+  });
+  assert.deepEqual(styles, [{ id: BOOT_STYLE_ID, textContent: output }]);
+  assert.ok(injection.text.includes(createWallpaperFilters.toString()));
   assert.doesNotMatch(bootThemeCSS(settings, { ...cache, imageUrl: 'https://example.test/invalid' }, day, false), /filter:|::before|https:\/\//);
-  assert.match(bootThemeCSS({ ...settings, filterMode: 'none' }, cache, day, false), /\[data-dsh-boot\]::before\{[^}]+filter:none/);
+  assert.match(bootThemeCSS({ ...settings, filterMode: 'none' }, cache, day, false), /html:has\(> body\[data-ds-dark-theme\]\)::before\{[^}]+filter:none/);
 });
 
 test('both locales name each filter and adjustment; settings preview keeps the original image', async () => {
@@ -99,7 +105,6 @@ test('both locales name each filter and adjustment; settings preview keeps the o
   assert.match(source, /if \(backgroundOnly\) \{[^}]+publish\(\{ settings[^}]*\}\);\s+if \(weatherChanged\) void weather.sync\(settings\);\s+return;/);
   assert.match(source, /className: 'bdt-preview-image', src: s\.url/);
   assert.doesNotMatch(source, /bdt-preview-tint|filter: look\?\.filter/);
-  assert.match(source, /accent: meta\.imagePalette \|\| fallbackAccent/);
   assert.doesNotMatch(source, /extractImagePalettes|getImageData/);
   const manifest = JSON.parse(await read('package.json'));
   assert.ok(manifest.files.includes('src/shared'));

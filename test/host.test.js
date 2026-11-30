@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, SCENE_PATH, isBingImageId } from '../src/server/bing-source.js'
+import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, PALETTE_PATH, SCENE_PATH, isBingImageId } from '../src/server/bing-source.js'
 import { encodeDepthPayload } from '../src/server/depth-service.js'
 import { apply, createResources, inject, SHARP_ASSET_PATH } from '../src/server/index.js'
 
@@ -406,7 +406,7 @@ test('apply uses one owned effect, unregisters all routes and aborts both market
   }
   apply(ctx)
   assert.equal(effects, 1)
-  assert.deepEqual([...registered.keys()], [DAILY_PATH, IMAGE_PATH, DEPTH_PATH, SCENE_PATH, SHARP_ASSET_PATH, '/bing-daily-theme/api/default-settings'])
+  assert.deepEqual([...registered.keys()], [DAILY_PATH, IMAGE_PATH, PALETTE_PATH, DEPTH_PATH, SCENE_PATH, SHARP_ASSET_PATH, '/bing-daily-theme/api/default-settings'])
   const results = MARKETS.map(market => registered.get(DAILY_PATH).resource(
     request(`${DAILY_PATH}?market=${market}`, { headers: { host: '127.0.0.1:3001' } }),
   ))

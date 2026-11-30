@@ -12,23 +12,40 @@ const image = jpeg.encode({ width: 24, height: 16, data: pixels }, 85).data
 const owner = () => ({ principal: { kind: 'owner' }, signal: new AbortController().signal })
 const request = (pathname, init) => new Request(`https://dsh.test${pathname}`, init)
 
-test('daily metadata includes server-extracted colours and dimensions with analysis coalesced', async t => {
+test('a deferred daily response releases the photo while normal metadata and palette readers share analysis', { timeout: 5000 }, async t => {
   const analyze = createImageAnalyzer()
+  const gate = Promise.withResolvers()
   let analyzes = 0
   const source = createBingSource({
-    async analyzeImage(bytes, signal) { analyzes++; return analyze(bytes, signal) },
+    async analyzeImage(bytes, signal) { analyzes++; await gate.promise; return analyze(bytes, signal) },
     async fetchImpl(url) {
       return url.includes('HPImageArchive')
         ? Response.json({ images: [{ startdate: '20261127', url: `/th?id=${id}` }] })
         : new Response(image, { headers: { 'content-type': 'image/jpeg' } })
     },
   })
-  t.after(() => source.dispose())
-  const [a, b] = await Promise.all([source.daily(), source.daily()])
+  t.after(() => { gate.resolve(); source.dispose() })
+  const api = createResources({ source, admit: () => ({ rejection: 401 }) })
+  const legacy = source.daily()
+  const deferred = await api.daily(request(`${DAILY_PATH}?deferPalette=1`), owner())
+  const fast = await deferred.json()
+  assert.equal(deferred.status, 200)
+  assert.equal(fast.palettePending, true)
+  assert.equal(fast.imagePalette, undefined)
+  assert.equal((await api.image(request(fast.imageUrl), owner())).status, 200)
+  const paletteUrl = fast.imageUrl.replace('/api/image?', '/api/palette?')
+  assert.equal((await api.palette(request(paletteUrl))).status, 401)
+  assert.equal((await api.palette(request(paletteUrl.replace('?id=', '?market=en-US&id=')), owner())).status, 404)
+  const colors = api.palette(request(paletteUrl), owner())
+  gate.resolve()
+  const [a, b, ready] = await Promise.all([legacy, source.daily(), colors])
   assert.deepEqual(b, a)
   assert.deepEqual([a.imageWidth, a.imageHeight], [24, 16])
   assert.ok(a.imagePalette.content[0][0] > 190)
   assert.equal((await source.daily()).imagePalette, a.imagePalette)
+  assert.equal(ready.status, 200)
+  assert.deepEqual((await ready.json()).imagePalette, a.imagePalette)
+  assert.deepEqual(await (await api.daily(request(`${DAILY_PATH}?deferPalette=1`), owner())).json(), a)
   assert.equal(analyzes, 1)
 })
 

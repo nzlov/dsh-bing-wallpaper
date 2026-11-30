@@ -4,6 +4,7 @@ export const RESOLUTION = '1080p'
 export const RESOLUTIONS = Object.freeze(['1080p', '2k', '4k'])
 export const DAILY_PATH = '/bing-daily-theme/api/daily'
 export const IMAGE_PATH = '/bing-daily-theme/api/image'
+export const PALETTE_PATH = '/bing-daily-theme/api/palette'
 export const DEPTH_PATH = '/bing-daily-theme/api/depth'
 export const SCENE_PATH = '/bing-daily-theme/api/scene'
 const BING_ORIGINS = new Map([
@@ -196,15 +197,19 @@ export function createBingSource({
         // Archive URLs only admit an ID; construct only fixed Bing resolution URLs.
         const url = upstreamImageUrl(origin, record.id, resolution)
         const bytes = await download(url, 'image')
-        const analysis = await analyzeImage?.(bytes, lifetime.signal).catch(() => undefined)
-        image = { bytes, contentType: 'image/jpeg', analysis }
+        image = { bytes, contentType: 'image/jpeg' }
+        if (analyzeImage) {
+          image.analysisPending = Promise.resolve().then(() => analyzeImage(bytes, lifetime.signal))
+            .catch(() => null)
+            .then(analysis => { image.analysis = analysis ?? null; return image.analysis })
+        }
       }
       if (disposed) throw new BingSourceError('Bing source disposed')
       // Atomic publication: a failed new download never replaces the old picture.
       state.images.delete(record.id)
       state.images.set(record.id, image)
       while (state.images.size > 2) state.images.delete(state.images.keys().next().value)
-      state.snapshot = { ...record.metadata, ...image.analysis }
+      state.snapshot = { metadata: record.metadata, image }
       state.stale = false
       state.nextCheck = now() + refreshMs
     } catch (error) {
@@ -212,21 +217,29 @@ export function createBingSource({
       state.nextCheck = now() + retryMs
       if (disposed || !state.snapshot) throw error
     }
-    return { ...state.snapshot, ...(state.stale ? { stale: true } : {}) }
   }
 
   return {
-    async daily(market = MARKET, resolution = RESOLUTION) {
+    async daily(market = MARKET, resolution = RESOLUTION, { deferPalette = false } = {}) {
       if (disposed) throw new BingSourceError('Bing source disposed')
       if (!isBingMarket(market)) throw new BingSourceError('Unsupported Bing market')
       if (!isBingResolution(resolution)) throw new BingSourceError('Unsupported Bing resolution')
       const state = states.get(`${market}:${resolution}`)
-      if (now() < state.nextCheck) {
-        if (!state.snapshot) throw new BingSourceError('Bing temporarily unavailable')
-        return { ...state.snapshot, ...(state.stale ? { stale: true } : {}) }
+      if (now() >= state.nextCheck) {
+        if (!state.pending) state.pending = refresh(market, resolution, state).finally(() => { state.pending = undefined })
+        await state.pending
       }
-      if (!state.pending) state.pending = refresh(market, resolution, state).finally(() => { state.pending = undefined })
-      return state.pending
+      if (disposed) throw new BingSourceError('Bing source disposed')
+      if (!state.snapshot) throw new BingSourceError('Bing temporarily unavailable')
+      const { metadata, image } = state.snapshot
+      const stale = state.stale
+      const analysis = deferPalette ? image.analysis : await image.analysisPending
+      if (disposed) throw new BingSourceError('Bing source disposed')
+      return {
+        ...metadata, ...analysis,
+        ...(deferPalette && image.analysisPending && analysis === undefined ? { palettePending: true } : {}),
+        ...(stale ? { stale: true } : {}),
+      }
     },
     image(id, market = MARKET, resolution = RESOLUTION) {
       if (disposed || !isBingMarket(market) || !isBingResolution(resolution) || !isBingImageId(id)) return undefined

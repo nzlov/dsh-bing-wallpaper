@@ -538,7 +538,7 @@ async function settingsApp(t, parallaxModes, { photoPending, depthPending, langu
       return depthPending;
     }
     assert.ok(url.includes('/api/daily'));
-    return Response.json({ market: 'zh-CN', imageUrl: IMAGE_URL, date: '2026-11-24', parallaxModes });
+    return Response.json({ market: 'zh-CN', imageUrl: IMAGE_URL, imagePalette: [40, 105, 205], date: '2026-11-24', parallaxModes });
   });
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter(child => child != null && child !== false) }),
@@ -572,7 +572,7 @@ test('photo and depth start concurrently and a pending or failed depth request p
   assert.equal(fetch.mock.calls[1].arguments[0], DEPTH_URL);
   assert.equal(wallpaper(), undefined);
 
-  await themeReady; // Theme is visible while both downloads are still pending.
+  await themeReady;
   resolvePhoto();
   await flush();
   const first = wallpaper();

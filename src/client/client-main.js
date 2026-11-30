@@ -1,7 +1,8 @@
 // Bundled by scripts/build.mjs. No runtime imports except the shared React instance.
 import { DEFAULT_SETTINGS_PATH } from '../shared/default-settings.js';
 import { PREFERENCES_KEY, BOOT_CACHE_KEY, BOOT_STYLE_ID, makeBootCache } from '../shared/boot-theme.js';
-import { MARKETPLACE_THEME_CSS, SHELL_WALLPAPER_CSS, SYSTEM_TWEAKS_CSS, pluginPageCSS } from './compatibility.js';
+import { SHELL_WALLPAPER_CSS } from '../shared/shell-wallpaper.js';
+import { MARKETPLACE_THEME_CSS, SYSTEM_TWEAKS_CSS, pluginPageCSS } from './compatibility.js';
 import { wallpaperFilters } from '../shared/wallpaper-filter.js';
 import { sidebarBackgroundCSS, sidebarColors, mountSidebarBackground, SIDEBAR_SURFACES } from './wallpaper/sidebar-background.js';
 import { createWeatherController, customEndpoint, WEATHER_PROVIDERS } from './weather/weather.js';
@@ -15,7 +16,6 @@ import { createDepthParallaxRenderer } from './wallpaper/parallax-depth-renderer
 import { renderPaletteMiniature, PALETTE_PREVIEW_CSS } from './theme/palette-preview.js';
 
 const weatherChoices = ['off', 'location', ...WEATHER_EFFECTS];
-const fallbackAccent = [92, 116, 132];
 const SHARP_RENDERER_URL = '/bing-daily-theme/assets/sharp-renderer.js';
 const SHARP_DOCS_URL = 'https://github.com/nzlov/dsh-bing-wallpaper/blob/main/docs/sharp-install';
 
@@ -38,6 +38,16 @@ function canPrefetchParallax(mode) {
     && !window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
 }
 
+function matchesWallpaperSource(source, settings) {
+  return source?.market === settings.market && (source.resolution || '1080p') === settings.resolution;
+}
+
+function isImagePalette(palette, mode) {
+  const isRgb = rgb => Array.isArray(rgb) && rgb.length === 3 && rgb.every(value => Number.isFinite(value) && value >= 0 && value <= 255);
+  const isList = colors => Array.isArray(colors) && colors.length > 0 && colors.every(isRgb);
+  return isRgb(palette) || isList(palette) || isList(palette?.[mode]);
+}
+
 export function createPlugin(React, core, dictionaries, createAppearanceController) {
   const h = React.createElement, NS = 'bing-daily-theme', SOURCE = '@nzlov/dsh-bing-wallpaper';
   const KEY = PREFERENCES_KEY;
@@ -55,13 +65,13 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
       let settings = core.normalizeSettings(cached);
       let followsDefault = !cached || cached.followsDefault === true;
       let revision = 0;
-      let state = { settings, followsDefault, defaultBusy: false, defaultNotice: '', busy: false, issue: '', meta: null, url: '', accent: fallbackAccent, scheme: ctx.theme.getTheme().active.colorScheme, storageIssue: false };
+      let state = { settings, followsDefault, defaultBusy: false, defaultNotice: '', busy: false, issue: '', meta: null, url: '', accent: null, scheme: ctx.theme.getTheme().active.colorScheme, storageIssue: false };
       const listeners = new Set();
       const publish = patch => { state = { ...state, ...patch }; listeners.forEach(fn => fn()); };
       const weather = createWeatherController(publish);
       const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
       const useState = () => React.useSyncExternalStore(subscribe, () => state);
-      let paletteSource;
+      let startupWallpaper;
       let alive = true, tokenDisposer, controller, parallaxPrefetch;
       const appearance = createAppearanceController(ctx.theme, () => {
         settings = { ...settings, mode: 'follow' }; save(); publish({ settings, followsDefault, defaultNotice: '' });
@@ -110,7 +120,7 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
           if (next.day === next.night) throw new Error();
           if (startup) {
             settings = next;
-            if (paletteSource) syncTokens();
+            syncTokens();
           } else update(next, false);
           save(true);
           publish({ settings, followsDefault, defaultNotice: writing ? 'defaultSaved' : '' });
@@ -122,21 +132,26 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
       }
       function restoreTheme() { appearance.restore(); }
       function syncMode() { appearance.sync(settings); }
-      function syncTokens() {
-        const matches = paletteSource?.market === settings.market && (paletteSource.resolution || '1080p') === settings.resolution;
-        if (!settings.enabled || !settings.dynamic || (paletteSource && !matches)) {
+      function syncTokens({ photoOnly = false } = {}) {
+        const photoSource = state.meta ?? startupWallpaper;
+        const matches = matchesWallpaperSource(photoSource, settings);
+        const hasPalette = settings.dynamic && state.accent;
+        if (!settings.enabled || !settings.dynamic || (photoSource && !matches)) {
           try { localStorage.removeItem(BOOT_CACHE_KEY); } catch { /* Best-effort startup cache only. */ }
         }
-        if (!settings.enabled || (!state.url && !(settings.dynamic && matches))) {
+        if (!settings.enabled || (!state.url && !hasPalette)) {
           tokenDisposer?.(); tokenDisposer = undefined; return;
         }
         const tokens = core.makeTokens(settings.dynamic ? state.accent : [112, 112, 112], settings.strength, settings.dynamic ? settings.paletteMode : 'monochrome', settings.dynamic ? settings.textColorMode : 'theme', settings.dynamic ? { pureBlackDark: settings.pureBlackDark, systemTweaks: settings.systemTweaks } : {});
-        if (!settings.dynamic) for (const key of Object.keys(tokens)) if (key !== '--dsw-alias-bg-base') delete tokens[key];
-        const previous = tokenDisposer;
-        tokenDisposer = ctx.theme.overrideTokens(SOURCE, tokens);
-        previous?.();
-        if (settings.dynamic && matches) {
-          try { localStorage.setItem(BOOT_CACHE_KEY, JSON.stringify(makeBootCache(settings, tokens, paletteSource.imageUrl, state.accent))); }
+        if (!photoOnly || !tokenDisposer) {
+          const overrides = hasPalette ? tokens : { '--dsw-alias-bg-base': tokens['--dsw-alias-bg-base'] };
+          const previous = tokenDisposer;
+          tokenDisposer = ctx.theme.overrideTokens(SOURCE, overrides);
+          previous?.();
+        }
+        if (settings.dynamic && (!photoSource || matches)) {
+          // Persist the displayed photo independently of the newest palette.
+          try { localStorage.setItem(BOOT_CACHE_KEY, JSON.stringify(makeBootCache(settings, tokens, photoSource?.imageUrl, state.accent))); }
           catch { /* Palette persistence must not break wallpaper or theme application. */ }
         }
       }
@@ -167,15 +182,31 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
         if (!settings.enabled) { generation++; controller?.abort(); discardParallaxPrefetch(); publish({ busy: false }); }
         else if (!wasEnabled || sourceChanged) void refresh();
       }
+      async function refreshPalette(meta, current, signal) {
+        try {
+          let palette = meta.imagePalette;
+          if (meta.palettePending === true) {
+            const response = await fetch(meta.imageUrl.replace('/api/image?', '/api/palette?'), {
+              credentials: 'same-origin', signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+            });
+            if (!response.ok) return;
+            palette = (await response.json()).imagePalette;
+          }
+          if (!alive || current !== generation || !isImagePalette(palette, settings.paletteMode)) return;
+          publish({ accent: palette });
+          if (settings.dynamic) syncTokens();
+        } catch { /* Keep the active palette if analysis or its request fails. */ }
+      }
       async function refresh() {
         if (!alive || !settings.enabled || state.busy) return;
         const current = ++generation, market = settings.market, resolution = settings.resolution;
+        controller?.abort();
         const requestController = new AbortController(); controller = requestController;
         const signal = requestController.signal, timeout = setTimeout(() => requestController.abort(), 30000);
         publish({ busy: true, issue: '' }); lastCheck = Date.now();
         let preparedParallax;
         try {
-          const response = await fetch(`/bing-daily-theme/api/daily?market=${market}${resolution === '1080p' ? '' : `&resolution=${resolution}`}`, { signal, credentials: 'same-origin', cache: 'no-store' });
+          const response = await fetch(`/bing-daily-theme/api/daily?market=${market}${resolution === '1080p' ? '' : `&resolution=${resolution}`}&deferPalette=1`, { signal, credentials: 'same-origin', cache: 'no-store' });
           if (!response.ok) throw new Error(`Metadata HTTP ${response.status}`);
           const meta = await response.json();
           const marketPrefix = market === 'en-US' ? 'market=en-US&' : '';
@@ -186,9 +217,7 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
           const url = meta.imageUrl;
           const photoPending = url === state.url ? state.photo : decodeWallpaperImage(url, signal);
           if (url !== state.url) preparedParallax = prefetchParallax(meta, url);
-          paletteSource = meta;
-          publish({ accent: meta.imagePalette || fallbackAccent });
-          if (settings.dynamic) syncTokens();
+          void refreshPalette(meta, current, signal);
           const photo = await photoPending;
           if (!alive || current !== generation) return;
           publish({
@@ -196,7 +225,7 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
             imageWidth: meta.imageWidth || photo.naturalWidth,
             imageHeight: meta.imageHeight || photo.naturalHeight,
           });
-          if (!settings.dynamic) syncTokens();
+          syncTokens({ photoOnly: true });
           lastDay = core.localDate();
         } catch (error) {
           if (preparedParallax && parallaxPrefetch === preparedParallax) discardParallaxPrefetch();
@@ -250,10 +279,11 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
 ${PALETTE_PREVIEW_CSS}
 @media(max-width:560px){.bdt-page{padding:16px}.bdt-row{gap:8px}.bdt-row>label{width:100%}.bdt-row:has(.bdt-wallpaper-select,.bdt-filter-range)>.bdt-control,.bdt-page .bdt-wallpaper-select{width:100%}.bdt-filter-range{flex:1}}`;
       function Wallpaper() {
-        // apply() can precede other plugins or a startup failure: keep the boot
-        // palette until the real shell actually mounts, even without an image.
-        React.useEffect(() => { document.getElementById(BOOT_STYLE_ID)?.remove(); }, []);
         const s = useState();
+        // The cached backdrop covers the shell until the decoded image's style is committed.
+        React.useLayoutEffect(() => {
+          if (s.url || !s.settings.enabled) document.getElementById(BOOT_STYLE_ID)?.remove();
+        }, [s.url, s.settings.enabled]);
         // DSH's transparent session tiles share the outer window's wallpaper and weather.
         const tiled = Boolean(window.frameElement?.matches('iframe[data-dsh-tile-layout]'));
         const condition = s.url && !tiled ? activeWeatherEffect(s) : null;
@@ -365,7 +395,7 @@ ${PALETTE_PREVIEW_CSS}
         const parallaxCanvas = parallaxUrl ? '[data-bdt-sidebar-image]>[data-bdt-sidebar-canvas]{display:block;width:100%;height:100%;pointer-events:none}' : '';
         const opaqueParallax = parallaxUrl && parallaxMode === 'depth'
           ? 'html[data-bdt-parallax-active]::before{display:none}html[data-bdt-parallax-active] [data-bdt-sidebar-image]{background-image:none!important}' : '';
-        return h('style', null, `html{background-color:${mainBase};background-image:none}body{background-color:transparent!important}${filter}${SHELL_WALLPAPER_CSS}${sidebars}${parallaxCanvas}${opaqueParallax}${active ? WEATHER_LAYOUT_CSS : ''}${s.settings.dynamic ? MARKETPLACE_THEME_CSS : ''}${s.settings.dynamic && s.settings.systemTweaks ? SYSTEM_TWEAKS_CSS : ''}${pluginPageCSS(s.settings.dynamic)}`);
+        return h('style', null, `html{background-color:${mainBase};background-image:none}${filter}${SHELL_WALLPAPER_CSS}${sidebars}${parallaxCanvas}${opaqueParallax}${active ? WEATHER_LAYOUT_CSS : ''}${s.settings.dynamic ? MARKETPLACE_THEME_CSS : ''}${s.settings.dynamic && s.settings.systemTweaks ? SYSTEM_TWEAKS_CSS : ''}${pluginPageCSS(s.settings.dynamic)}`);
       }
       function WeatherForm({ config, observation, status, row }) {
         const [draft, setDraft] = React.useState(config);
@@ -584,11 +614,12 @@ ${PALETTE_PREVIEW_CSS}
         // HTTP cache can be disabled while the last wallpaper palette is still available.
         try {
           const boot = JSON.parse(localStorage.getItem(BOOT_CACHE_KEY));
-          if (settings.enabled && settings.dynamic && boot?.version === 3 && boot.accent
-              && boot.market === settings.market && boot.resolution === settings.resolution) {
-            paletteSource = boot;
-            publish({ accent: boot.accent });
-            syncTokens();
+          if (settings.enabled && settings.dynamic && boot?.version === 3 && matchesWallpaperSource(boot, settings)) {
+            startupWallpaper = boot;
+            if (isImagePalette(boot.accent, settings.paletteMode)) {
+              publish({ accent: boot.accent });
+              syncTokens();
+            }
           }
         } catch { /* Start with daily metadata if storage is unavailable. */ }
         const start = () => {
