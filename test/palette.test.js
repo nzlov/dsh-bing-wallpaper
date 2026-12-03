@@ -296,13 +296,13 @@ test('settings reject invalid fields and bound visibility to 10..100', () => {
   for (const input of [null, undefined, false, 42, 'invalid']) assert.deepEqual(normalizeSettings(input), DEFAULTS);
 });
 
-test('source defaults migrate to China and only the two fixed markets are accepted', () => {
+test('source defaults migrate to China and only the fixed sources are accepted', () => {
   assert.equal(DEFAULTS.market, 'zh-CN');
-  for (const market of ['zh-CN', 'en-US']) {
+  for (const market of ['zh-CN', 'en-US', 'nasa']) {
     const prefs = { ...DEFAULTS, market, paletteMode: 'soft', strength: 73 };
     assert.deepEqual(normalizeSettings(prefs), prefs);
   }
-  for (const market of [undefined, null, '', 'global', 'EN-US', 'fr-FR', 'https://evil.test', {}, []]) {
+  for (const market of [undefined, null, '', 'global', 'EN-US', 'NASA', 'fr-FR', 'https://evil.test', {}, []]) {
     assert.equal(normalizeSettings({ market }).market, 'zh-CN');
   }
 });

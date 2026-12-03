@@ -34,7 +34,7 @@ test('wallpaper and palette update independently and keep the last available lay
   const imagePalette = Object.fromEntries(core.PALETTE_MODES.map((mode, index) =>
     [mode, [[40 + index * 10, 105, 205], [45, 170, 70], [215, 80, 45]]]));
   let metadata = { market: 'zh-CN', imageUrl, imageWidth: 256, imageHeight: 144, imagePalette };
-  let paletteResponse, failDecode = false;
+  let paletteResponse, dailyResponse, failDecode = false;
   let cachedBackdrop = { remove() { cachedBackdrop = null; } };
   globalThis.document = {
     createElement() { assert.fail('the image does not need a canvas for theme colours'); },
@@ -59,7 +59,7 @@ test('wallpaper and palette update independently and keep the last available lay
     if (url === metadata.imageUrl.replace('/api/image?', '/api/palette?')) return paletteResponse;
     assert.ok(url.startsWith('/bing-daily-theme/api/daily'));
     assert.equal(new URL(url, 'https://dsh.test').searchParams.get('deferPalette'), '1');
-    return Response.json(metadata);
+    return dailyResponse ?? Response.json(metadata);
   });
   const en = JSON.parse(await readFile(new URL('../locale/en.json', import.meta.url), 'utf8'));
   const layoutEffects = [];
@@ -125,7 +125,27 @@ test('wallpaper and palette update independently and keep the last available lay
   assert.equal(decodes, 1, 'mode changes reuse the same wallpaper');
   assert.equal(fetch.mock.callCount(), 1, 'mode changes reuse palette metadata');
 
-  const refresh = () => view().find(node => node.props.className === 'bdt-photo-refresh').props.onClick();
+  const button = () => view().find(node => node.props.className === 'bdt-photo-refresh').props;
+  const refresh = () => button().onClick();
+  dailyResponse = new Response(null, { status: 502 });
+  await refresh();
+  assert.equal(view().find(node => node.props.className === 'bdt-photo-status').children[0], en.fetchFailed);
+
+  const daily = Promise.withResolvers();
+  dailyResponse = daily.promise;
+  const firstClick = refresh();
+  assert.equal(refresh(), firstClick, 'repeated clicks return the in-flight refresh');
+  assert.equal(button().disabled, true);
+  assert.equal(button()['aria-busy'], true);
+  await flush();
+  const forceValues = () => fetch.mock.calls.filter(call => call.arguments[0].includes('/api/daily'))
+    .map(call => new URL(call.arguments[0], 'https://dsh.test').searchParams.get('force'));
+  assert.deepEqual(forceValues(), [null, '1', '1']);
+  dailyResponse = undefined;
+  daily.resolve(Response.json(metadata));
+  await firstClick;
+  assert.equal(button().disabled, false);
+  assert.equal(decodes, 1, 'same ID reuses the displayed image');
   const secondUrl = '/bing-daily-theme/api/image?id=OHR.Second_1920x1080.jpg';
   const pendingPalette = Promise.withResolvers();
   const previousTheme = writes.at(-1);
@@ -133,12 +153,16 @@ test('wallpaper and palette update independently and keep the last available lay
   paletteResponse = pendingPalette.promise;
   refresh();
   await flush();
-  assert.equal(fetch.mock.callCount(), 3);
+  assert.equal(fetch.mock.callCount(), 5);
   assert.ok(commitWallpaper().children[0].includes(secondUrl));
   assert.deepEqual(writes.at(-1), previousTheme, 'the ready image keeps the previous theme during analysis');
   assert.equal(bootCache().imageUrl, secondUrl);
   assert.deepEqual(bootCache().accent, imagePalette);
 
+  const paletteCalls = url => fetch.mock.calls.filter(call => call.arguments[0] === url.replace('/api/image?', '/api/palette?'));
+  await refresh();
+  assert.equal(paletteCalls(secondUrl).length, 1);
+  assert.equal(paletteCalls(secondUrl)[0].arguments[1].signal.aborted, false);
   const secondAccent = [198, 78, 124];
   pendingPalette.resolve(Response.json({ imagePalette: secondAccent }));
   await flush();
@@ -162,10 +186,36 @@ test('wallpaper and palette update independently and keep the last available lay
   refresh();
   await flush();
   const latestAccent = [151, 125, 24];
+  const latestUrl = '/bing-daily-theme/api/image?id=OHR.Latest_1920x1080.jpg';
+  metadata = { ...metadata, imageUrl: latestUrl };
+  failDecode = false;
   paletteResponse = Response.json({ imagePalette: latestAccent });
-  refresh();
+  await refresh();
   await flush();
+  assert.equal(paletteCalls(secondUrl).at(-1).arguments[1].signal.aborted, true);
   superseded.resolve(Response.json({ imagePalette: [10, 180, 180] }));
   await flush();
   assert.deepEqual(bootCache().accent, latestAccent, 'a superseded palette cannot replace a newer result');
+
+  const switchMarket = value => view().find(node => node.props.id === 'bdt-market').props.onChange({ target: { value } });
+  const nasa = Promise.withResolvers();
+  dailyResponse = nasa.promise;
+  switchMarket('nasa');
+  await flush();
+  const nasaRequest = fetch.mock.calls.at(-1).arguments;
+  assert.match(nasaRequest[0], /market=nasa/);
+  assert.equal(button().disabled, true);
+  dailyResponse = undefined;
+  switchMarket('zh-CN');
+  await flush();
+  assert.equal(nasaRequest[1].signal.aborted, true);
+  assert.deepEqual(forceValues().slice(-2), [null, null], 'source switches use passive refresh');
+  assert.equal(button().disabled, false, 'Bing can finish while the old NASA request is pending');
+  nasa.resolve(Response.json({
+    market: 'nasa', imageUrl: '/bing-daily-theme/api/image?market=nasa&id=NASA.0123456789abcdef.jpg',
+    imagePalette: [0, 140, 180],
+  }));
+  await flush();
+  assert.equal(bootCache().imageUrl, latestUrl);
+  assert.deepEqual(bootCache().accent, latestAccent);
 });

@@ -11,7 +11,8 @@ import { weatherBackdrop } from './weather/weather-backdrop.js';
 import { createWeatherEngine } from './weather/precipitation.js';
 import { FACING_BEARINGS } from './weather/window-light.js';
 import { alignWallpaper } from './wallpaper/wallpaper-alignment.js';
-import { decodeWallpaperImage, isParallaxModeAvailable, mountParallaxWallpaper, parallaxDataUrl, PARALLAX_MODES } from './wallpaper/wallpaper-parallax.js';
+import { decodeWallpaperImage, isParallaxModeAvailable, listenForReducedMotion, mountParallaxWallpaper, parallaxDataUrl, PARALLAX_MODES } from './wallpaper/wallpaper-parallax.js';
+import { loadParallaxData } from './wallpaper/parallax-data.js';
 import { createDepthParallaxRenderer } from './wallpaper/parallax-depth-renderer.js';
 import { renderPaletteMiniature, PALETTE_PREVIEW_CSS } from './theme/palette-preview.js';
 
@@ -32,10 +33,9 @@ function activeWeatherEffect({ settings, observation }) {
   return mode === 'location' ? observation?.effect ?? null : null;
 }
 
-function canPrefetchParallax(mode) {
+function canPrefetchParallax(mode, reducedMotion) {
   const hasWebGL = window.WebGL2RenderingContext || (mode === 'depth' && window.WebGLRenderingContext);
-  return hasWebGL && !document.hidden && !window.frameElement?.matches('iframe[data-dsh-tile-layout]')
-    && !window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  return hasWebGL && !document.hidden && !window.frameElement?.matches('iframe[data-dsh-tile-layout]') && !reducedMotion?.matches;
 }
 
 function matchesWallpaperSource(source, settings) {
@@ -71,8 +71,9 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
       const weather = createWeatherController(publish);
       const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
       const useState = () => React.useSyncExternalStore(subscribe, () => state);
-      let startupWallpaper;
-      let alive = true, tokenDisposer, controller, parallaxPrefetch;
+      let startupWallpaper, mountedParallax;
+      let alive = true, tokenDisposer, controller, pendingRefresh, paletteRequest, parallaxPrefetch;
+      const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
       const appearance = createAppearanceController(ctx.theme, () => {
         settings = { ...settings, mode: 'follow' }; save(); publish({ settings, followsDefault, defaultNotice: '' });
       }, core.scheduledScheme);
@@ -84,15 +85,31 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
       function prefetchParallax(meta, url) {
         discardParallaxPrefetch();
         const { parallaxMode, parallaxStrength } = settings;
-        if (!parallaxStrength || !isParallaxModeAvailable(meta, parallaxMode) || !canPrefetchParallax(parallaxMode)) return;
+        if (!parallaxStrength || !isParallaxModeAvailable(meta, parallaxMode) || !canPrefetchParallax(parallaxMode, reducedMotion)) return;
         const dataUrl = parallaxDataUrl(url, parallaxMode);
         if (!dataUrl) return;
         const controller = new AbortController();
-        const pending = Promise.resolve().then(() => fetch(dataUrl, {
-          signal: controller.signal, credentials: 'same-origin', priority: 'low',
-        })).catch(() => null);
-        parallaxPrefetch = { dataUrl, controller, pending };
-        return parallaxPrefetch;
+        const task = loadParallaxData(dataUrl, controller.signal, fetch, 'low');
+        const entry = { dataUrl, controller, task };
+        parallaxPrefetch = entry;
+        const settle = () => {
+          entry.settled = true;
+          if (parallaxPrefetch === entry && entry.consumed) parallaxPrefetch = undefined;
+        };
+        void task.then(settle, settle);
+        return entry;
+      }
+      async function loadParallaxForRenderer(url, signal) {
+        signal.throwIfAborted();
+        if (parallaxPrefetch?.dataUrl === url) {
+          if (parallaxPrefetch.settled) {
+            const { task } = parallaxPrefetch;
+            parallaxPrefetch = undefined;
+            return task;
+          }
+          parallaxPrefetch.consumed = true;
+        }
+        return loadParallaxData(url, signal);
       }
       function save(follow = false) {
         followsDefault = follow;
@@ -172,52 +189,82 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
         if (sourceChanged) {
           // Invalidate even a request still decoding: a slow old source must not
           // overwrite a newer choice. Keep its displayed photo until success.
-          generation++; controller?.abort(); lastCheck = 0; lastDay = '';
+          generation++; controller?.abort(); discardPalette(); lastCheck = 0; lastDay = '';
           discardParallaxPrefetch();
           publish({ busy: false });
         }
         if (next.mode !== settings.mode || !next.enabled) restoreTheme();
         settings = next; if (persist) save(); publish({ settings, followsDefault, defaultNotice: '', issue: '' }); syncTokens(); syncMode();
         if (weatherChanged) void weather.sync(settings);
-        if (!settings.enabled) { generation++; controller?.abort(); discardParallaxPrefetch(); publish({ busy: false }); }
+        if (!settings.enabled) { generation++; controller?.abort(); discardPalette(); discardParallaxPrefetch(); publish({ busy: false }); }
         else if (!wasEnabled || sourceChanged) void refresh();
       }
-      async function refreshPalette(meta, current, signal) {
-        try {
-          let palette = meta.imagePalette;
-          if (meta.palettePending === true) {
-            const response = await fetch(meta.imageUrl.replace('/api/image?', '/api/palette?'), {
-              credentials: 'same-origin', signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
-            });
-            if (!response.ok) return;
-            palette = (await response.json()).imagePalette;
-          }
-          if (!alive || current !== generation || !isImagePalette(palette, settings.paletteMode)) return;
-          publish({ accent: palette });
-          if (settings.dynamic) syncTokens();
-        } catch { /* Keep the active palette if analysis or its request fails. */ }
+      function discardPalette() {
+        paletteRequest?.controller.abort();
+        paletteRequest = undefined;
       }
-      async function refresh() {
-        if (!alive || !settings.enabled || state.busy) return;
-        const current = ++generation, market = settings.market, resolution = settings.resolution;
-        controller?.abort();
+      function applyPalette(palette) {
+        if (!isImagePalette(palette, settings.paletteMode)) return;
+        publish({ accent: palette });
+        if (settings.dynamic) syncTokens();
+      }
+      function refreshPalette(meta) {
+        const url = meta.imageUrl.replace('/api/image?', '/api/palette?');
+        if (paletteRequest && paletteRequest.url !== url) discardPalette();
+        applyPalette(meta.imagePalette);
+        if (meta.palettePending !== true) return;
+        if (paletteRequest) return paletteRequest.task;
+
+        const controller = new AbortController();
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+        const entry = { url, controller };
+        paletteRequest = entry;
+        entry.task = Promise.resolve().then(async () => {
+          signal.throwIfAborted();
+          const response = await fetch(url, { credentials: 'same-origin', signal });
+          if (!response.ok) return;
+          const { imagePalette } = await response.json();
+          if (alive && paletteRequest === entry && !signal.aborted) applyPalette(imagePalette);
+        }).catch(() => { /* Keep the active palette if analysis or its request fails. */ })
+          .finally(() => { if (paletteRequest === entry) paletteRequest = undefined; });
+        return entry.task;
+      }
+      function refresh({ force = false } = {}) {
+        if (!alive || !settings.enabled) return;
+        if (pendingRefresh?.generation === generation) return pendingRefresh.task;
+        const current = generation, market = settings.market, resolution = settings.resolution;
         const requestController = new AbortController(); controller = requestController;
         const signal = requestController.signal, timeout = setTimeout(() => requestController.abort(), 30000);
-        publish({ busy: true, issue: '' }); lastCheck = Date.now();
+        const task = Promise.resolve().then(() => loadWallpaper({ current, market, resolution, signal, force })).finally(() => {
+          clearTimeout(timeout);
+          if (pendingRefresh?.task !== task) return;
+          pendingRefresh = undefined;
+          controller = undefined;
+          if (alive && current === generation) publish({ busy: false });
+        });
+        pendingRefresh = { generation: current, task };
+        lastCheck = Date.now();
+        publish({ busy: true, issue: '' });
+        return task;
+      }
+      async function loadWallpaper({ current, market, resolution, signal, force }) {
         let preparedParallax;
         try {
-          const response = await fetch(`/bing-daily-theme/api/daily?market=${market}${resolution === '1080p' ? '' : `&resolution=${resolution}`}&deferPalette=1`, { signal, credentials: 'same-origin', cache: 'no-store' });
+          signal.throwIfAborted();
+          const response = await fetch(`/bing-daily-theme/api/daily?market=${market}${resolution === '1080p' ? '' : `&resolution=${resolution}`}&deferPalette=1${force ? '&force=1' : ''}`, { signal, credentials: 'same-origin', cache: 'no-store' });
           if (!response.ok) throw new Error(`Metadata HTTP ${response.status}`);
           const meta = await response.json();
-          const marketPrefix = market === 'en-US' ? 'market=en-US&' : '';
+          const marketPrefix = market === 'zh-CN' ? '' : `market=${market}&`;
           const resPrefix = resolution === '1080p' ? '' : `resolution=${resolution}&`;
-          const expectedImage = new RegExp(`^\\/bing-daily-theme\\/api\\/image\\?${marketPrefix}${resPrefix}id=OHR\\.[A-Za-z0-9][A-Za-z0-9_-]*_1920x1080\\.jpg$`);
+          const idPattern = market === 'nasa' ? 'NASA\\.[a-f0-9]{16}\\.(?:jpg|jpeg|png|webp)' : 'OHR\\.[A-Za-z0-9][A-Za-z0-9_-]*_1920x1080\\.jpg';
+          const expectedImage = new RegExp(`^\\/bing-daily-theme\\/api\\/image\\?${marketPrefix}${resPrefix}id=${idPattern}$`);
           if (meta.market !== market || (meta.resolution || '1080p') !== resolution || typeof meta.imageUrl !== 'string' || meta.imageUrl.length > 300 || !expectedImage.test(meta.imageUrl)) throw new Error('Invalid wallpaper source or URL');
           if (!alive || current !== generation) return;
           const url = meta.imageUrl;
-          const photoPending = url === state.url ? state.photo : decodeWallpaperImage(url, signal);
-          if (url !== state.url) preparedParallax = prefetchParallax(meta, url);
-          void refreshPalette(meta, current, signal);
+          const samePhoto = url === state.url;
+          const photoPending = samePhoto ? state.photo : decodeWallpaperImage(url, signal);
+          if (!samePhoto) preparedParallax = prefetchParallax(meta, url);
+          void refreshPalette(meta);
           const photo = await photoPending;
           if (!alive || current !== generation) return;
           publish({
@@ -227,12 +274,14 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
           });
           syncTokens({ photoOnly: true });
           lastDay = core.localDate();
+          const { parallaxMode, parallaxStrength } = settings;
+          if (force && samePhoto && parallaxStrength && isParallaxModeAvailable(meta, parallaxMode)
+            && mountedParallax?.dataUrl === parallaxDataUrl(url, parallaxMode)) {
+            mountedParallax.controller.retryNow();
+          }
         } catch (error) {
           if (preparedParallax && parallaxPrefetch === preparedParallax) discardParallaxPrefetch();
           if (alive && current === generation) publish({ issue: state.url ? (state.meta?.market !== market || (state.meta?.resolution || '1080p') !== resolution) ? 'sourceFailed' : 'fetchFailed' : 'firstFetchFailed' });
-        } finally {
-          clearTimeout(timeout);
-          if (alive && current === generation) publish({ busy: false });
         }
       }
       function tick() {
@@ -287,8 +336,8 @@ ${PALETTE_PREVIEW_CSS}
         // DSH's transparent session tiles share the outer window's wallpaper and weather.
         const tiled = Boolean(window.frameElement?.matches('iframe[data-dsh-tile-layout]'));
         const condition = s.url && !tiled ? activeWeatherEffect(s) : null;
-        const { parallaxMode } = s.settings;
-        const parallaxUrl = s.settings.enabled && !tiled && isParallaxModeAvailable(s.meta, parallaxMode)
+        const { parallaxMode, parallaxStrength } = s.settings;
+        const parallaxUrl = s.settings.enabled && parallaxStrength > 0 && !tiled && isParallaxModeAvailable(s.meta, parallaxMode)
           ? parallaxDataUrl(s.url, parallaxMode) : '';
         const { mode, facing } = s.settings.weather;
         const dayStart = s.settings.mode === 'schedule' ? s.settings.day : null;
@@ -306,25 +355,17 @@ ${PALETTE_PREVIEW_CSS}
         React.useLayoutEffect(() => {
           if (!parallaxUrl) return;
           const createRenderer = parallaxMode === 'sharp' ? loadSharpParallaxRenderer : createDepthParallaxRenderer;
-          let activePrefetch;
           const controller = mountParallaxWallpaper({
             document, window, url: s.url, photo: s.photo, dataUrl: parallaxUrl, createRenderer,
             imageWidth: s.imageWidth, imageHeight: s.imageHeight, settings: s.settings,
-            async fetchImpl(url, options) {
-              if (parallaxPrefetch?.dataUrl !== url) return fetch(url, options);
-              const { controller, pending } = parallaxPrefetch;
-              parallaxPrefetch = undefined;
-              activePrefetch = controller;
-              const response = await pending;
-              options.signal.throwIfAborted();
-              if (!response) throw new Error('Parallax data unavailable');
-              return response;
-            },
+            loadData: loadParallaxForRenderer,
           });
+          const mounted = { dataUrl: parallaxUrl, controller };
+          mountedParallax = mounted;
           parallaxRef.current = controller;
           return () => {
+            if (mountedParallax === mounted) mountedParallax = undefined;
             parallaxRef.current = null;
-            activePrefetch?.abort();
             controller.dispose();
           };
         }, [parallaxUrl, s.url, s.photo, parallaxMode]);
@@ -503,7 +544,11 @@ ${PALETTE_PREVIEW_CSS}
         // must not recalculate all ten paired palettes or fetch another image.
         const palettes = React.useMemo(() => core.PALETTE_MODES.map(mode => ({ mode, tokens: core.makeTokens(s.accent, prefs.strength, mode, prefs.textColorMode, { pureBlackDark: prefs.pureBlackDark, systemTweaks: prefs.systemTweaks }) })), [s.accent, prefs.strength, prefs.textColorMode, prefs.pureBlackDark, prefs.systemTweaks]);
         const paletteGroup = React.useId();
-        const copyrightUrl = typeof s.meta?.copyrightUrl === 'string' && /^https:\/\/(?:www|cn)\.bing\.com\//.test(s.meta.copyrightUrl) ? s.meta.copyrightUrl : 'https://www.bing.com/';
+        const isNasa = s.meta?.market === 'nasa';
+        const copyrightUrl = typeof s.meta?.copyrightUrl === 'string'
+          && (isNasa ? /^https:\/\/www\.nasa\.gov\// : /^https:\/\/(?:www|cn)\.bing\.com\//).test(s.meta.copyrightUrl)
+          ? s.meta.copyrightUrl
+          : (isNasa ? 'https://www.nasa.gov/image-of-the-day/' : 'https://www.bing.com/');
         return h('section', { className: 'bdt-page', 'aria-label': t('title') },
           h('style', null, css), h('h2', null, t('title')),
           h('figure', { className: 'bdt-photo' },
@@ -512,9 +557,9 @@ ${PALETTE_PREVIEW_CSS}
               : h('div', { className: 'bdt-preview', role: 'img', 'aria-label': t('preview') }),
             s.meta && h('figcaption', { className: 'bdt-photo-caption' },
               h('div', { className: 'bdt-photo-heading' }, h('strong', null, s.meta.title || t('preview')), h('span', { className: 'bdt-photo-date' }, `${s.meta.date} · ${t(`market.${s.meta.market}`)}`)),
-              h('div', { className: 'bdt-photo-details' }, h('a', { href: copyrightUrl, target: '_blank', rel: 'noopener noreferrer' }, s.meta.copyright || t('source')),
+              h('div', { className: 'bdt-photo-details' }, h('a', { href: copyrightUrl, target: '_blank', rel: 'noopener noreferrer' }, s.meta.copyright || t(isNasa ? 'source.nasa' : 'source')),
                 prefs.dynamic && h('div', { className: 'bdt-swatches', 'aria-label': t('palette') }, ...['light', 'dark'].map(mode => h('span', { key: mode, className: 'bdt-swatch', title: t(mode), style: { backgroundColor: tokens['--dsw-alias-brand-primary'][mode] } }))))),
-            h('button', { className: 'bdt-photo-refresh', type: 'button', disabled: s.busy || !prefs.enabled, 'aria-label': t('refresh'), title: t('refresh'), 'aria-busy': s.busy, onClick: () => void refresh() },
+            h('button', { className: 'bdt-photo-refresh', type: 'button', disabled: s.busy || !prefs.enabled, 'aria-label': t('refresh'), title: t('refresh'), 'aria-busy': s.busy, onClick: () => refresh({ force: true }) },
               h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: false },
                 h('path', { d: 'M3 12a9 9 0 0 1 15.36-6.36L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.36 6.36L3 16M8 16H3v5' })))),
           h('span', { className: 'bdt-photo-status', role: 'status', 'aria-live': 'polite' }, !prefs.enabled ? t('paused') : s.busy ? t('loading') : s.issue ? t(s.issue) : t(s.meta ? (s.meta.resolution || '1080p') !== prefs.resolution ? 'sourceFailed' : s.meta.market === prefs.market ? 'ready' : 'sourceFailed' : 'waiting')),
@@ -526,7 +571,7 @@ ${PALETTE_PREVIEW_CSS}
           s.defaultNotice && h('p', { role: 'status' }, t(s.defaultNotice)),
           group('wallpaper',
             row('enabled', checkbox('enabled')),
-            row('market', h('select', { id: 'bdt-market', value: prefs.market, onChange: e => update({ market: e.target.value }), className: 'bdt-wallpaper-select' }, ...['zh-CN', 'en-US'].map(market => h('option', { key: market, value: market }, t(`market.${market}`))))),
+            row('market', h('select', { id: 'bdt-market', value: prefs.market, onChange: e => update({ market: e.target.value }), className: 'bdt-wallpaper-select' }, ...['zh-CN', 'en-US', 'nasa'].map(market => h('option', { key: market, value: market }, t(`market.${market}`))))),
             row('resolution', h('select', { id: 'bdt-resolution', value: prefs.resolution, disabled: !prefs.enabled, onChange: e => update({ resolution: e.target.value }), className: 'bdt-wallpaper-select' }, ...core.RESOLUTIONS.map(resolution => h('option', { key: resolution, value: resolution }, t(`resolution.${resolution}`)))))),
           group('appearance',
             row('mode', h('select', { id: 'bdt-mode', value: prefs.mode, onChange: e => update({ mode: e.target.value }) }, ...['schedule', 'system', 'follow', 'light', 'dark'].map(mode => h('option', { key: mode, value: mode }, t(mode))))),
@@ -610,6 +655,9 @@ ${PALETTE_PREVIEW_CSS}
             update(core.normalizeSettings(record), false);
           } catch { /* Ignore invalid third-party storage writes. */ }
         };
+        const stopReducedMotionListener = listenForReducedMotion(reducedMotion, () => {
+          if (reducedMotion.matches) discardParallaxPrefetch();
+        });
         document.addEventListener('visibilitychange', wake); window.addEventListener('online', online); window.addEventListener('storage', storage);
         // HTTP cache can be disabled while the last wallpaper palette is still available.
         try {
@@ -629,7 +677,10 @@ ${PALETTE_PREVIEW_CSS}
         if (followsDefault) void profileDefault('load', true).then(start);
         else start();
         return () => {
-          weather.dispose(); alive = false; generation++; clearInterval(timer); controller?.abort(); discardParallaxPrefetch();
+          stopReducedMotionListener();
+          weather.dispose(); alive = false; generation++; clearInterval(timer); controller?.abort(); discardPalette(); discardParallaxPrefetch();
+          mountedParallax?.controller.dispose();
+          mountedParallax = undefined;
           document.removeEventListener('visibilitychange', wake); window.removeEventListener('online', online); window.removeEventListener('storage', storage);
           document.getElementById(BOOT_STYLE_ID)?.remove();
           tokenDisposer?.(); restoreTheme(); listeners.clear();

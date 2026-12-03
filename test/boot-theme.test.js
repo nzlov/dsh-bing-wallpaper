@@ -189,4 +189,20 @@ test('startup cache is tied to the selected source and permits only its canonica
   assert.equal(css(settings, fourKCache), '');
   assert.equal(css({ ...settings, resolution: '2k' }, fourKCache), '');
   assert.match(css(fourK, { ...fourKCache, imageUrl }), /background-image:none!important/);
+
+  const nasa = { ...settings, market: 'nasa' };
+  const nasaUrl = '/bing-daily-theme/api/image?market=nasa&id=NASA.0123456789abcdef.jpg';
+  const nasaPngUrl = '/bing-daily-theme/api/image?market=nasa&resolution=2k&id=NASA.fedcba9876543210.png';
+  const nasaCache = makeBootCache(nasa, makeTokens([190, 105, 52], nasa.strength, nasa.paletteMode), nasaUrl);
+  assert.equal(nasaCache.market, 'nasa');
+  assert.ok(css(nasa, nasaCache).includes(`url("${nasaUrl}")`));
+  assert.equal(css(settings, nasaCache), '');
+  assert.equal(css(nasa, cache(settings)), '');
+  assert.match(css(nasa, { ...nasaCache, imageUrl }), /background-image:none!important/);
+  assert.match(css(nasa, { ...nasaCache, imageUrl: nasaUrl.replace('market=nasa&', '') }), /background-image:none!important/);
+  assert.match(css(settings, { ...cache(settings), imageUrl: nasaUrl }), /background-image:none!important/);
+  const nasa2k = { ...nasa, resolution: '2k' };
+  const nasa2kCache = makeBootCache(nasa2k, makeTokens([190, 105, 52], nasa2k.strength, nasa2k.paletteMode), nasaPngUrl);
+  assert.ok(css(nasa2k, nasa2kCache).includes(`url("${nasaPngUrl}")`));
+  assert.match(css(nasa2k, { ...nasa2kCache, imageUrl: nasaUrl }), /background-image:none!important/);
 });

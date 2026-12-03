@@ -74,6 +74,44 @@ test('same image is inferred at most once across concurrent requests, memory cac
   second.dispose()
 })
 
+test('different images queue one inference at a time and reject new work when full', async t => {
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const order = []
+  let active = 0, peak = 0
+  const service = createDepthService({
+    cacheDir: null, maxPending: 2, width: 1, height: 1,
+    async inferImpl(bytes) {
+      order.push(bytes[4])
+      peak = Math.max(peak, ++active)
+      try {
+        if (bytes[4] === JPEG_A[4]) {
+          started.resolve()
+          await release.promise
+          throw new Error('inference failed')
+        }
+        return Uint8Array.of(bytes[4])
+      } finally {
+        active--
+      }
+    },
+  })
+  t.after(() => { release.resolve(); service.dispose() })
+  const a = service.estimate(JPEG_A)
+  const firstFailed = assert.rejects(a, /inference failed/)
+  await started.promise
+  const b = service.estimate(JPEG_B)
+  const sameB = service.estimate(JPEG_B.slice())
+  await assert.rejects(service.estimate(JPEG_C), /queue is full/)
+  assert.deepEqual(order, [JPEG_A[4]])
+  release.resolve()
+  await firstFailed
+  assert.equal(await b, await sameB)
+  await service.estimate(JPEG_C)
+  assert.deepEqual(order, [JPEG_A[4], JPEG_B[4], JPEG_C[4]])
+  assert.equal(peak, 1)
+})
+
 test('corrupt disk cache entries are ignored and replaced, and disk cache prunes oldest entries', async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'bdt-depth-prune-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

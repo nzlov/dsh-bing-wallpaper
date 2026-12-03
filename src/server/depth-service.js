@@ -112,6 +112,7 @@ export function createDepthService({
   height = DEPTH_HEIGHT,
   maxMemoryEntries = 8,
   maxDiskEntries = 60,
+  maxPending = 8,
   available,
   resolveImpl,
   inferImpl,
@@ -124,6 +125,7 @@ export function createDepthService({
   const modelDir = cacheDir ? path.join(cacheDir, 'models') : null
   const memoryCache = new Map()
   const pending = new Map()
+  let inferenceQueue = Promise.resolve()
   let pipelinePromise = null
   let pipelineInstance = null
   let disposed = false
@@ -219,7 +221,12 @@ export function createDepthService({
     }
     const { estimator, RawImage } = await loadPipeline()
     if (disposed) throw new Error('Depth service disposed')
-    const input = await RawImage.fromBlob(new Blob([imageBytes], { type: 'image/jpeg' }))
+    const mime = imageBytes[0] === 0x89 && imageBytes[1] === 0x50 && imageBytes[2] === 0x4e && imageBytes[3] === 0x47
+      ? 'image/png'
+      : imageBytes[0] === 0x52 && imageBytes[1] === 0x49 && imageBytes[2] === 0x46 && imageBytes[3] === 0x46
+        ? 'image/webp'
+        : 'image/jpeg'
+    const input = await RawImage.fromBlob(new Blob([imageBytes], { type: mime }))
     const output = await estimator(input)
     if (disposed) throw new Error('Depth service disposed')
     const resized = await output.depth.resize(width, height)
@@ -237,8 +244,17 @@ export function createDepthService({
 
   async function computeOnce(key, imageBytes) {
     const cached = await readDisk(key)
-    const raw = cached ?? await runInference(imageBytes)
     if (disposed) throw new Error('Depth service disposed')
+    let raw = cached
+    if (!raw) {
+      const inference = inferenceQueue.then(() => {
+        if (disposed) throw new Error('Depth service disposed')
+        return runInference(imageBytes)
+      })
+      inferenceQueue = inference.catch(() => {})
+      raw = await inference
+      if (disposed) throw new Error('Depth service disposed')
+    }
     // Keep the existing disk format raw and smooth exactly once for a memory-cache entry.
     const payload = smoothDepthPayload(raw)
     rememberMemory(key, payload)
@@ -257,16 +273,16 @@ export function createDepthService({
         throw new Error('Invalid image bytes')
       }
       const key = hashImageBytes(imageBytes)
+      const shared = pending.get(key)
+      if (shared) return shared
       const hit = memoryCache.get(key)
       if (hit) {
         rememberMemory(key, hit)
         return hit
       }
-      let task = pending.get(key)
-      if (!task) {
-        task = computeOnce(key, imageBytes).finally(() => { pending.delete(key) })
-        pending.set(key, task)
-      }
+      if (pending.size >= maxPending) throw new Error('Depth inference queue is full')
+      const task = computeOnce(key, imageBytes).finally(() => { pending.delete(key) })
+      pending.set(key, task)
       return task
     },
     dispose() {
@@ -276,7 +292,7 @@ export function createDepthService({
       const instance = pipelineInstance
       pipelineInstance = null
       pipelinePromise = null
-      if (instance?.dispose) void Promise.resolve(instance.dispose()).catch(() => {})
+      if (instance?.dispose) void inferenceQueue.then(() => instance.dispose()).catch(() => {})
     },
   }
 }

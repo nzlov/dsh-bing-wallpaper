@@ -29,7 +29,7 @@ export function bootThemeCSS(settings, cache, now, systemDark, followDark, rende
       || (cache.textColorMode ?? 'theme') !== (settings.textColorMode ?? 'theme')
       || Boolean(cache.pureBlackDark) !== Boolean(settings.pureBlackDark)
       || cache.strength !== settings.strength
-      || !['zh-CN', 'en-US'].includes(settings.market ?? 'zh-CN') || (cache.market ?? 'zh-CN') !== (settings.market ?? 'zh-CN')
+      || !['zh-CN', 'en-US', 'nasa'].includes(settings.market ?? 'zh-CN') || (cache.market ?? 'zh-CN') !== (settings.market ?? 'zh-CN')
       || !['1080p', '2k', '4k'].includes(settings.resolution ?? '1080p') || (cache.resolution ?? '1080p') !== (settings.resolution ?? '1080p')
       || !Number.isFinite(settings.strength) || settings.strength < 10 || settings.strength > 100) return '';
   let dark;
@@ -46,11 +46,16 @@ export function bootThemeCSS(settings, cache, now, systemDark, followDark, rende
   else return '';
   // Never store blob URLs or request an arbitrary cached URL at startup.
   const url = cache.imageUrl;
+  const market = settings.market ?? 'zh-CN';
   const resolution = settings.resolution ?? '1080p';
   const imageMatch = typeof url === 'string' && url.length <= 300
-    && /^\/bing-daily-theme\/api\/image\?(market=en-US&)?(?:resolution=(2k|4k)&)?id=OHR\.[A-Za-z0-9][A-Za-z0-9_-]*_1920x1080\.jpg$/.exec(url);
-  const photo = imageMatch && Boolean(imageMatch[1]) === (settings.market === 'en-US')
-    && (imageMatch[2] || '1080p') === resolution ? `url("${url}")` : '';
+    && (market === 'nasa'
+      ? /^\/bing-daily-theme\/api\/image\?market=nasa&(?:resolution=(2k|4k)&)?id=NASA\.[a-f0-9]{16}\.(?:jpg|jpeg|png|webp)$/.exec(url)
+      : /^\/bing-daily-theme\/api\/image\?(market=en-US&)?(?:resolution=(2k|4k)&)?id=OHR\.[A-Za-z0-9][A-Za-z0-9_-]*_1920x1080\.jpg$/.exec(url));
+  const photo = imageMatch && (market === 'nasa'
+    ? (imageMatch[1] || '1080p') === resolution
+    : Boolean(imageMatch[1]) === (market === 'en-US') && (imageMatch[2] || '1080p') === resolution)
+    ? `url("${url}")` : '';
   function render(dark, body) {
     const colors = cache.colors?.[dark ? 'dark' : 'light'];
     const roles = ['background', 'primary', 'secondary', 'tertiary', 'border', 'brand'];

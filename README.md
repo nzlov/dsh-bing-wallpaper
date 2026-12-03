@@ -8,7 +8,7 @@ Daily Bing wallpapers, image-derived theme colours, and automatic light/dark app
 
 ## Features
 
-- Daily Bing wallpapers from China or the US in 1080p, 2K, or 4K. Wallpapers refresh automatically or on demand and include the photo title, date, and credits.
+- Daily wallpapers from China, International (Bing), or NASA in 1080p, 2K, or 4K. Wallpapers refresh automatically or on demand and include the photo title, date, and credits or source link.
 - Wallpaper colours carry through to the interface, syntax highlighting, and diffs. Choose from ten palette styles with light and dark previews, high-contrast text, and a pure black dark mode.
 - Light and dark appearance can follow the system, DSH, or a schedule, or stay fixed.
 - Adjust wallpaper visibility and apply blur, frosted glass, blue tint, grayscale, or dimming. Each sidebar can use the wallpaper or a solid theme colour, with its own visibility, filter, and tint.
@@ -34,6 +34,8 @@ npm run build
 Then install this directory in DSH using its absolute path.
 
 Open **Settings → Bing daily wallpaper**. Plugin source lives in `src/`. Rebuild to update `dist/client.js`. When updating an installed bundle, follow Plugin Manager’s restart instructions.
+
+NASA WebP wallpaper analysis requires FFmpeg with WebP decoding support on the DSH server’s `PATH`. Without it, the wallpaper still displays, and its dimensions and image-derived palette are unavailable.
 
 ### Optional parallax modes
 
@@ -65,8 +67,8 @@ For a custom provider, enter an HTTPS endpoint that supports browser cross-origi
 
 ## Notes
 
-- No API key or CDN is required. Wallpaper requests go only to fixed Bing HTTPS endpoints; chat content and browser credentials are not forwarded to Bing.
-- The server caches original Bing images in memory and checks for new images hourly. Refreshing may reuse the previous image. The two regions may show the same photo.
+- No API key or CDN is required. Wallpaper requests go only to fixed Bing and NASA HTTPS endpoints; chat content and browser credentials are not forwarded upstream.
+- The server caches original wallpaper images in memory and checks for new images hourly. Refreshing may reuse the previous image. The two Bing regions may show the same photo.
 - New devices load the current profile’s default settings. Select **Save as default** to store the current settings (including weather location and custom endpoint) on the server. Subsequent edits apply only to the current browser. Select **Use default settings** to replace local settings and follow the profile again. Existing browser preferences are preserved on upgrade.
 - DSH’s appearance preference is shared across the profile; use scheduling in one primary browser to avoid competing schedules.
 
@@ -76,4 +78,4 @@ Author: [nzlov](https://github.com/nzlov).
 
 - Plugin code and the original SVG icon: [MIT](LICENSE).
 - Material Color Utilities: Apache-2.0; see [third-party notices](third-party/NOTICES.md) and the [included license](third-party/material-color-utilities-LICENSE.txt).
-- Photographs belong to Bing and the respective photographers. The plugin’s license does not grant rights to redistribute or commercially use those photographs. Follow the copyright link shown on each image.
+- Photographs belong to Bing, NASA, and the respective photographers. The plugin’s license does not grant rights to redistribute or commercially use those photographs. Follow the source or copyright link shown on each image.

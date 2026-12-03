@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { gunzipSync, gzipSync } from 'node:zlib'
+import { deflateSync, gunzipSync, gzipSync } from 'node:zlib'
 import jpeg from 'jpeg-js'
 import { createBingSource, DAILY_PATH, SCENE_PATH } from '../src/server/bing-source.js'
 import { createResources, SHARP_ASSET_PATH } from '../src/server/index.js'
@@ -47,6 +47,60 @@ test('a deferred daily response releases the photo while normal metadata and pal
   assert.deepEqual((await ready.json()).imagePalette, a.imagePalette)
   assert.deepEqual(await (await api.daily(request(`${DAILY_PATH}?deferPalette=1`), owner())).json(), a)
   assert.equal(analyzes, 1)
+})
+
+test('force retries failed analysis of the same photo and all readers share the retry', async t => {
+  const gate = Promise.withResolvers()
+  const imagePalette = [208, 41, 28]
+  let analyzes = 0, archives = 0, downloads = 0
+  const source = createBingSource({
+    async analyzeImage() {
+      if (++analyzes === 1) return null
+      await gate.promise
+      return { imagePalette }
+    },
+    async fetchImpl(url) {
+      if (url.includes('HPImageArchive')) {
+        archives++
+        return Response.json({ images: [{ startdate: '20261127', url: `/th?id=${id}` }] })
+      }
+      downloads++
+      return new Response(image, { headers: { 'content-type': 'image/jpeg' } })
+    },
+  })
+  t.after(() => { gate.resolve(); source.dispose() })
+  const api = createResources({ source, admit: () => ({ rejection: 401 }) })
+  const first = await source.daily()
+  const paletteUrl = first.imageUrl.replace('/api/image?', '/api/palette?')
+  assert.equal((await api.palette(request(paletteUrl), owner())).status, 503)
+  assert.equal((await source.daily()).imagePalette, undefined)
+  assert.equal(analyzes, 1)
+
+  const force = () => api.daily(request(`${DAILY_PATH}?force=1&deferPalette=1`), owner())
+  const responses = await Promise.all([force(), force(), force()])
+  for (const response of responses) assert.equal((await response.json()).palettePending, true)
+  assert.deepEqual([archives, downloads, analyzes], [2, 1, 2])
+  const palette = api.palette(request(paletteUrl), owner())
+  gate.resolve()
+  assert.deepEqual(await (await palette).json(), { imagePalette })
+  assert.equal((await (await force()).json()).palettePending, undefined)
+  assert.deepEqual([archives, downloads, analyzes], [3, 1, 2])
+})
+
+test('image analyzer shares a SHA-256 task across byte-identical buffers and releases failed tasks', async () => {
+  const analyze = createImageAnalyzer()
+  const { signal } = new AbortController()
+  const corrupted = Buffer.from([0xff, 0xd8])
+  const bad = analyze(corrupted, signal)
+  assert.equal(analyze(Buffer.from(corrupted), signal), bad)
+  const first = analyze(image, signal)
+  assert.equal(analyze(new Uint8Array(image), signal), first)
+  await assert.rejects(bad)
+  const result = await first
+  assert.deepEqual([result.imageWidth, result.imageHeight], [24, 16])
+  const retry = analyze(corrupted, signal)
+  assert.notEqual(retry, bad)
+  await assert.rejects(retry)
 })
 
 test('SHARP exposes gzip model data and camera metadata for the current owner wallpaper', async () => {
@@ -112,4 +166,42 @@ test('optional SHARP script is owner-only and loaded once without a wallpaper re
   assert.deepEqual(Buffer.from(await get.arrayBuffer()), code)
   assert.equal(head.headers.get('content-length'), String(code.length))
   assert.equal(await head.text(), '')
+})
+
+function makeSolidPng(width, height, [r, g, b, a = 255]) {
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length)
+    out.writeUInt32BE(data.length, 0)
+    out.write(type, 4, 'ascii')
+    data.copy(out, 8)
+    return out
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  const scanlines = Buffer.alloc(height * (1 + width * 4))
+  for (let y = 0; y < height; y++) {
+    const row = y * (1 + width * 4)
+    scanlines[row] = 0
+    for (let x = 0; x < width; x++) {
+      const p = row + 1 + x * 4
+      scanlines[p] = r; scanlines[p + 1] = g; scanlines[p + 2] = b; scanlines[p + 3] = a
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(scanlines)),
+    chunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+test('image analyzer extracts dimensions and palettes from PNG wallpapers', { timeout: 5000 }, async () => {
+  const analyze = createImageAnalyzer()
+  const png = makeSolidPng(20, 12, [34, 156, 224, 255])
+  const result = await analyze(png, new AbortController().signal)
+  assert.deepEqual([result.imageWidth, result.imageHeight], [20, 12])
+  assert.ok(result.imagePalette.content[0][2] > 180)
 })

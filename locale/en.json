@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Bing daily wallpaper",
-    "description": "Daily Bing wallpaper with image-derived colours, ten HCT styles, visibility up to 100%, and automatic light/dark appearance. Open Settings → Bing daily wallpaper. Offers Bing China and international (US) sources, keeps the last image when updates fail, and offers system, schedule and fixed appearance modes. Profile defaults and per-device controls; appearance changes use DSH’s shared theme preference. Images remain subject to Bing and photographer rights."
+    "description": "Daily Bing or NASA wallpaper with image-derived colours, ten HCT styles, visibility up to 100%, and automatic light/dark appearance. Open Settings → Bing daily wallpaper. Offers China, International (Bing), and NASA sources, keeps the last image when updates fail, and offers system, schedule and fixed appearance modes. Profile defaults and per-device controls; appearance changes use DSH’s shared theme preference. Images remain subject to Bing, NASA, and photographer rights."
   },
   "title": "Bing daily wallpaper",
   "followingDefault": "Following profile default",
@@ -37,7 +37,8 @@
   "systemTweaks": "System tweaks",
   "market": "Wallpaper source",
   "market.zh-CN": "China",
-  "market.en-US": "International (US)",
+  "market.en-US": "International",
+  "market.nasa": "NASA",
   "resolution": "Image resolution",
   "resolution.1080p": "1080p (1920×1080)",
   "resolution.2k": "2K (2560×1440)",
@@ -131,10 +132,11 @@
   "preview": "Daily wallpaper preview",
   "palette": "Light and dark accent colours",
   "source": "View on Bing",
+  "source.nasa": "View on NASA",
   "paused": "Wallpaper and dynamic theme are paused",
   "firstFetchFailed": "Wallpaper could not be loaded. Check your connection and retry.",
   "fetchFailed": "Update failed. The previous wallpaper is kept; check your connection and retry.",
-  "stale": "Bing is unavailable. Showing the last successful wallpaper.",
+  "stale": "Wallpaper source is unavailable. Showing the last successful wallpaper.",
   "sameTime": "Light and dark times must be different.",
   "storageFailed": "These controls could not be saved in this browser."
 }

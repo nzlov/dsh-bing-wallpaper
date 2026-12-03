@@ -1,4 +1,5 @@
 import { decodeWallpaperImage } from './wallpaper-parallax.js';
+import { loadParallaxData } from './parallax-data.js';
 
 const DEPTH_MAGIC = [0x42, 0x44, 0x54, 0x44]; // BDTD
 const DEPTH_HEADER_BYTES = 8;
@@ -141,11 +142,11 @@ function createProgram(gl, modern) {
   return program;
 }
 
-async function loadDepth(url, signal, fetchImpl) {
+async function loadDepth(url, signal, loadData) {
+  signal.throwIfAborted();
   if (depthCache.has(url)) return depthCache.get(url);
-  const response = await fetchImpl(url, { credentials: 'same-origin', signal });
-  if (!response.ok) throw new Error('Depth map unavailable');
-  const data = decodeDepthPayload(await response.arrayBuffer());
+  const { bytes } = await loadData(url, signal);
+  const data = decodeDepthPayload(bytes);
   signal.throwIfAborted();
   if (!data) throw new Error('Invalid depth map');
   depthCache.set(url, data);
@@ -163,6 +164,7 @@ function configureTexture(gl, texture, filter) {
 
 export async function createDepthParallaxRenderer({
   canvas, photo, url, dataUrl, imageWidth, imageHeight, signal, fetchImpl = globalThis.fetch,
+  loadData = (url, signal) => loadParallaxData(url, signal, fetchImpl),
 }) {
   const options = { alpha: false, antialias: false, depth: false, stencil: false };
   const modern = canvas.getContext('webgl2', options);
@@ -182,7 +184,7 @@ export async function createDepthParallaxRenderer({
   try {
     const [image, depth] = await Promise.all([
       photo ?? decodeWallpaperImage(url, signal),
-      loadDepth(dataUrl, signal, fetchImpl),
+      loadDepth(dataUrl, signal, loadData),
     ]);
     signal.throwIfAborted();
     const textureWidth = Math.max(1, image.naturalWidth || imageWidth || 1920);

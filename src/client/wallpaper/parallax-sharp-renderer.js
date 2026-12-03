@@ -1,5 +1,6 @@
 import { SparkRenderer, SplatFileType, SplatMesh } from '@sparkjsdev/spark';
 import { PerspectiveCamera, Scene, WebGLRenderer } from 'three';
+import { loadParallaxData } from './parallax-data.js';
 
 const SPLAT_BYTES = 32;
 const MAX_CAMERA_SHIFT = 0.028;
@@ -37,7 +38,10 @@ export function positionSharpCamera(camera, { width, height, focal, depth }, fra
   camera.position.set(offset.x * shift * width, -offset.y * shift * height, 0);
 }
 
-export async function createSharpParallaxRenderer({ canvas, dataUrl, signal, fetchImpl, invalidate }) {
+export async function createSharpParallaxRenderer({
+  canvas, dataUrl, signal, fetchImpl, invalidate,
+  loadData = (url, signal) => loadParallaxData(url, signal, fetchImpl),
+}) {
   signal.throwIfAborted();
   const gl = canvas.getContext('webgl2', webglOptions);
   if (!gl || gl.isContextLost()) throw new Error('SHARP requires WebGL2');
@@ -56,13 +60,9 @@ export async function createSharpParallaxRenderer({ canvas, dataUrl, signal, fet
   }
 
   try {
-    const response = await fetchImpl(dataUrl, { credentials: 'same-origin', signal });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error('SHARP scene unavailable');
-    }
-    const intrinsics = sceneIntrinsics(response.headers);
-    const fileBytes = new Uint8Array(await response.arrayBuffer());
+    const { bytes, headers } = await loadData(dataUrl, signal);
+    const intrinsics = sceneIntrinsics(headers);
+    const fileBytes = new Uint8Array(bytes);
     signal.throwIfAborted();
     if (!fileBytes.byteLength || fileBytes.byteLength % SPLAT_BYTES) {
       throw new Error('Invalid SHARP scene data');

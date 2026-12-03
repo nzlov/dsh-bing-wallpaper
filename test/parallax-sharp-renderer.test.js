@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PerspectiveCamera, Vector3 } from 'three';
+import { loadParallaxData } from '../src/client/wallpaper/parallax-data.js';
 import { createSharpParallaxRenderer, positionSharpCamera } from '../src/client/wallpaper/parallax-sharp-renderer.js';
 
 const intrinsics = { width: 1920, height: 1080, focal: 1540, depth: 3 };
@@ -55,4 +56,37 @@ test('SHARP renderer checks WebGL2 before requesting a scene', async () => {
     canvas: { getContext: () => null }, signal: new AbortController().signal,
     fetchImpl: () => assert.fail('unsupported renderer should not fetch a scene'),
   }), /requires WebGL2/);
+});
+
+test('SHARP renderer and prefetch consume one response while cancelled readers detach', async () => {
+  const dataUrl = '/bing-daily-theme/api/scene?v=2&id=OHR.Sharp_1920x1080.jpg';
+  const held = Promise.withResolvers();
+  let requests = 0, reads = 0, transport;
+  const fetchImpl = (_url, { signal }) => {
+    requests++;
+    transport = signal;
+    return held.promise;
+  };
+  const prefetch = new AbortController();
+  const warmup = loadParallaxData(dataUrl, prefetch.signal, fetchImpl, 'low');
+  const canvas = { getContext: () => ({ isContextLost: () => false, getExtension: () => null }) };
+  const rendering = new AbortController();
+  const obsolete = createSharpParallaxRenderer({ canvas, dataUrl, signal: rendering.signal, fetchImpl });
+  const remaining = createSharpParallaxRenderer({ canvas, dataUrl, signal: new AbortController().signal, fetchImpl });
+  rendering.abort();
+  prefetch.abort();
+  await assert.rejects(warmup, { name: 'AbortError' });
+  await assert.rejects(obsolete, { name: 'AbortError' });
+  assert.equal(requests, 1);
+  assert.equal(transport.aborted, false);
+  held.resolve({
+    ok: true,
+    headers: new Headers({
+      'x-bdt-scene-width': '1920', 'x-bdt-scene-height': '1080',
+      'x-bdt-scene-focal-px': '1540', 'x-bdt-scene-near-depth': '3',
+    }),
+    async arrayBuffer() { reads++; return new ArrayBuffer(1); },
+  });
+  await assert.rejects(remaining, /Invalid SHARP scene data/);
+  assert.equal(reads, 1);
 });

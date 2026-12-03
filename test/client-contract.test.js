@@ -14,7 +14,7 @@ test('both locales label the ten palettes without removed help text or original 
     for (const mode of PALETTE_MODES) assert.ok(dict[`palette.${mode}`]?.length, mode);
     for (const key of Object.keys(dict)) assert.ok(!key.startsWith('paletteHint.'), key);
     for (const key of ['palette.original','paletteDisabled','visibilityHint','highVisibility','intro','note']) assert.ok(!(key in dict), `${key} removed`);
-    for (const key of ['loading','refresh','firstFetchFailed','fetchFailed','sourceFailed','storageFailed','market','market.zh-CN','market.en-US']) assert.ok(dict[key]?.length, `${key} retained`);
+    for (const key of ['loading','refresh','firstFetchFailed','fetchFailed','sourceFailed','storageFailed','market','market.zh-CN','market.en-US','market.nasa','source','source.nasa']) assert.ok(dict[key]?.length, `${key} retained`);
   }
 });
 test('simplified controls retain labels and values without dangling help references', async () => {
@@ -386,9 +386,9 @@ test('photo overlay keeps metadata and one accessible top-right refresh action',
   assert.match(figure, /s\.meta\.title \|\| t\('preview'\)/);
   assert.match(figure, /t\(`market\.\$\{s\.meta\.market\}`\)/);
   assert.match(figure, /target: '_blank', rel: 'noopener noreferrer'/);
-  assert.match(figure, /disabled: s\.busy \|\| !prefs\.enabled, 'aria-label': t\('refresh'\), title: t\('refresh'\), 'aria-busy': s\.busy, onClick: \(\) => void refresh\(\)/);
+  assert.match(figure, /disabled: s\.busy \|\| !prefs\.enabled, 'aria-label': t\('refresh'\), title: t\('refresh'\), 'aria-busy': s\.busy, onClick: \(\) => refresh\(\{ force: true \}\)/);
   assert.match(figure, /h\('svg', [^\n]+'aria-hidden': true, focusable: false/);
-  assert.equal((source.match(/onClick: \(\) => void refresh\(\)/g) || []).length, 1);
+  assert.equal((source.match(/onClick: \(\) => refresh\(\{ force: true \}\)/g) || []).length, 1);
   assert.match(source, /\.bdt-photo-caption\{[^}]*position:absolute[^}]+overflow:auto[^}]+background:linear-gradient\(to bottom,transparent/);
   assert.match(source, /max-height:calc\(100% - 64px\)/);
   assert.match(source, /\.bdt-photo\{[^}]*position:relative/);
@@ -423,9 +423,11 @@ test('market selection, feedback and refresh labels use matching bilingual dicti
   }
   assert.match(source, /row\('market', h\('select', \{ id: 'bdt-market', value: prefs\.market, onChange: e => update\(\{ market: e\.target\.value \}\)/);
   assert.match(source, /row\('resolution', h\('select', \{ id: 'bdt-resolution', value: prefs\.resolution/);
-  assert.match(source, /\['zh-CN', 'en-US'\]\.map\(market => h\('option'[^\n]+t\(`market\.\$\{market\}`\)/);
+  assert.match(source, /\['zh-CN', 'en-US', 'nasa'\]\.map\(market => h\('option'[^\n]+t\(`market\.\$\{market\}`\)/);
+  assert.deepEqual([dictionaries[1]['market.zh-CN'], dictionaries[1]['market.en-US'], dictionaries[1]['market.nasa']], ['国内', '国际', 'NASA']);
   for (const dictionary of dictionaries) {
-    assert.ok(dictionary['market.zh-CN']); assert.ok(dictionary['market.en-US']); assert.ok(dictionary.sourceFailed);
+    assert.ok(dictionary['market.zh-CN']); assert.ok(dictionary['market.en-US']); assert.ok(dictionary['market.nasa']);
+    assert.ok(dictionary['source.nasa']); assert.ok(dictionary.sourceFailed);
     for (const res of ['1080p', '2k', '4k']) assert.ok(dictionary[`resolution.${res}`], res);
   }
   assert.notEqual(dictionaries[0].sourceFailed, dictionaries[1].sourceFailed);
@@ -434,9 +436,9 @@ test('market selection, feedback and refresh labels use matching bilingual dicti
 test('source changes cancel obsolete work and cannot reuse or mislabel another market cache', async () => {
   const source = await read('src/client/client-main.js');
   assert.match(source, /sourceChanged = next\.market !== settings\.market/);
-  assert.match(source, /if \(sourceChanged\) \{[^}]+generation\+\+; controller\?\.abort\(\); lastCheck = 0; lastDay = '';/);
+  assert.match(source, /if \(sourceChanged\) \{[^}]+generation\+\+; controller\?\.abort\(\); discardPalette\(\); lastCheck = 0; lastDay = '';/);
   assert.match(source, /else if \(!wasEnabled \|\| sourceChanged\) void refresh\(\)/);
-  assert.match(source, /const current = \+\+generation, market = settings\.market/);
+  assert.match(source, /const current = generation, market = settings\.market/);
   assert.match(source, /api\/daily\?market=\$\{market\}/);
   assert.match(source, /meta\.market !== market/);
   assert.match(source, /if \(!alive \|\| current !== generation\)/);

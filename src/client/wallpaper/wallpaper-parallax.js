@@ -1,8 +1,13 @@
 import { wallpaperFilters } from '../../shared/wallpaper-filter.js';
 import { wallpaperGeometry } from './wallpaper-alignment.js';
+import { createSharedLoad } from './shared-load.js';
+import { ParallaxDataError } from './parallax-data.js';
 
 export const DEFAULT_PARALLAX_STRENGTH = 45;
 export const PARALLAX_MODES = Object.freeze(['depth', 'sharp']);
+
+const RETRY_BASE_MS = 1000;
+const MAX_AUTOMATIC_RETRIES = 5;
 
 export function normalizeParallaxStrength(value) {
   return Number.isFinite(value) ? Math.round(Math.min(100, Math.max(0, value))) : DEFAULT_PARALLAX_STRENGTH;
@@ -21,12 +26,14 @@ export function isParallaxModeAvailable(meta, mode) {
 
 export function parallaxDataUrl(imageUrl, mode) {
   if (typeof imageUrl !== 'string' || imageUrl.length > 300) return '';
-  if (!/^\/bing-daily-theme\/api\/image\?(?:market=en-US&)?(?:resolution=(?:2k|4k)&)?id=OHR\.[A-Za-z0-9][A-Za-z0-9_-]*_1920x1080\.jpg$/.test(imageUrl)) return '';
+  const isBing = /^\/bing-daily-theme\/api\/image\?(?:market=en-US&)?(?:resolution=(?:2k|4k)&)?id=OHR\.[A-Za-z0-9][A-Za-z0-9_-]*_1920x1080\.jpg$/.test(imageUrl);
+  const isNasa = /^\/bing-daily-theme\/api\/image\?market=nasa&(?:resolution=(?:2k|4k)&)?id=NASA\.[a-f0-9]{16}\.(?:jpg|jpeg|png|webp)$/.test(imageUrl);
+  if (!isBing && !isNasa) return '';
   if (!PARALLAX_MODES.includes(mode)) return '';
   return imageUrl.replace('/api/image?', mode === 'depth' ? '/api/depth?' : '/api/scene?v=2&');
 }
 
-export async function decodeWallpaperImage(url, signal) {
+export const decodeWallpaperImage = createSharedLoad(async (url, signal) => {
   signal.throwIfAborted();
   const image = new Image();
   let onAbort;
@@ -44,7 +51,7 @@ export async function decodeWallpaperImage(url, signal) {
   } finally {
     if (onAbort) signal.removeEventListener('abort', onAbort);
   }
-}
+});
 
 export function parallaxMotion(target, current, dtMs) {
   const factor = 1 - Math.exp(-Math.min(Math.max(dtMs, 0), 50) * 0.012);
@@ -122,21 +129,30 @@ function observeFramePointers(document, window, onMove, onLeave) {
   };
 }
 
+export function listenForReducedMotion(media, listener) {
+  if (media?.addEventListener && media.removeEventListener) {
+    media.addEventListener('change', listener);
+    return () => media.removeEventListener('change', listener);
+  }
+  media?.addListener?.(listener);
+  return () => media?.removeListener?.(listener);
+}
+
 export function mountParallaxWallpaper({
-  document, window, url, photo, dataUrl, imageWidth, imageHeight, settings, createRenderer, fetchImpl = globalThis.fetch,
+  document, window, url, photo, dataUrl, imageWidth, imageHeight, settings, createRenderer, loadData, fetchImpl = globalThis.fetch,
 }) {
   const root = document.documentElement;
   const media = window.matchMedia?.('(prefers-reduced-motion: reduce)');
-  const lifetime = new AbortController();
   let config = { imageWidth, imageHeight, settings };
   let strength = normalizeParallaxStrength(settings?.parallaxStrength) / 100;
-  let stopFramePointers;
-  let canvas, renderer, layout, crops, initializationStarted = false, failed = false, active = false;
+  let stopFramePointers, attempt, retryAt, retryTimer;
+  let retryCount = 0, disposed = false;
+  let canvas, renderer, layout, crops, active = false;
   let frame = 0, startFrame = 0, lastFrameTime = 0, lastPointerTime = 0, gyroBase;
   let target = { x: 0, y: 0 }, offset = { x: 0, y: 0 };
 
   function canDraw() {
-    return strength > 0 && !lifetime.signal.aborted && !document.hidden && !media?.matches && !failed;
+    return !disposed && strength > 0 && !document.hidden && !media?.matches;
   }
 
   function setActive(next) {
@@ -169,22 +185,35 @@ export function mountParallaxWallpaper({
     showPhoto();
   }
 
-  function disposeRenderer() {
+  function disposeAttempt() {
+    canvas?.removeEventListener('webglcontextlost', onContextLost);
+    attempt?.abort();
+    attempt = undefined;
     hide();
     stopFramePointers?.();
     stopFramePointers = undefined;
     renderer?.dispose();
     renderer = undefined;
-    canvas?.removeEventListener('webglcontextlost', onContextLost);
     canvas?.remove();
     if (canvas) { canvas.width = 0; canvas.height = 0; }
     canvas = undefined;
+    layout = undefined;
   }
 
-  function fail() {
-    failed = true;
-    lifetime.abort();
-    disposeRenderer();
+  function clearRetryTimer() {
+    if (retryTimer === undefined) return;
+    window.clearTimeout(retryTimer);
+    retryTimer = undefined;
+  }
+
+  function waitToRetry(error) {
+    retryAt = Infinity;
+    if (retryCount < MAX_AUTOMATIC_RETRIES) {
+      const delay = RETRY_BASE_MS * 2 ** retryCount;
+      retryCount++;
+      retryAt = Date.now() + Math.max(delay, error.retryAfterMs ?? 0);
+    }
+    resumeOrPause();
   }
 
   function measure() {
@@ -270,7 +299,7 @@ export function mountParallaxWallpaper({
     const next = renderer.interpolateMotion === false ? { ...target, settled: true } : parallaxMotion(target, offset, dt);
     offset = { x: next.x, y: next.y };
     lastFrameTime = next.settled ? 0 : now;
-    try { draw(); } catch { fail(); return; }
+    try { draw(); } catch { dispose(); return; }
     if (!next.settled) schedule();
   }
 
@@ -279,37 +308,62 @@ export function mountParallaxWallpaper({
   }
 
   async function initialize() {
-    if (initializationStarted || !dataUrl || !canDraw()) return;
-    initializationStarted = true;
-    canvas = document.createElement('canvas');
-    canvas.setAttribute('data-bdt-parallax-canvas', '');
-    canvas.setAttribute('aria-hidden', 'true');
-    Object.assign(canvas.style, { position: 'fixed', zIndex: '-3', pointerEvents: 'none', display: 'none' });
-    canvas.addEventListener('webglcontextlost', onContextLost);
+    if (attempt || !dataUrl || !canDraw()) return;
+    retryAt = undefined;
+    attempt = new AbortController();
+    const { signal } = attempt;
     try {
+      canvas = document.createElement('canvas');
+      canvas.setAttribute('data-bdt-parallax-canvas', '');
+      canvas.setAttribute('aria-hidden', 'true');
+      Object.assign(canvas.style, { position: 'fixed', zIndex: '-3', pointerEvents: 'none', display: 'none' });
+      canvas.addEventListener('webglcontextlost', onContextLost);
       const initialized = await createRenderer({
-        document, window, canvas, photo, url, dataUrl, imageWidth, imageHeight,
-        signal: lifetime.signal, fetchImpl, invalidate: schedule,
+        document, window, canvas, photo, url, dataUrl, imageWidth: config.imageWidth, imageHeight: config.imageHeight,
+        signal, loadData, fetchImpl, invalidate: () => { if (!signal.aborted) schedule(); },
       });
-      if (lifetime.signal.aborted) { initialized?.dispose(); return; }
-      if (!initialized) { fail(); return; }
+      if (signal.aborted) { initialized?.dispose(); return; }
+      if (!initialized) { dispose(); return; }
       renderer = initialized;
+      retryCount = 0;
       stopFramePointers = observeFramePointers(document, window, onPointerMove, onPointerLeave);
       (document.body || root).prepend(canvas);
       schedule();
-    } catch {
-      if (!lifetime.signal.aborted) fail();
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof ParallaxDataError && error.retryable) {
+        disposeAttempt();
+        waitToRetry(error);
+      } else {
+        dispose();
+      }
     }
   }
 
   function onContextLost(event) {
     event.preventDefault?.();
-    fail();
+    dispose();
   }
 
   function resumeOrPause() {
-    if (!canDraw()) { hide(); return; }
-    if (!initializationStarted && !startFrame && dataUrl) {
+    if (disposed) return;
+    if (!canDraw()) {
+      clearRetryTimer();
+      if (attempt && !renderer && (!strength || media?.matches)) disposeAttempt();
+      else hide();
+      return;
+    }
+    if (retryAt !== undefined) {
+      if (retryAt === Infinity || retryTimer !== undefined) return;
+      const remaining = retryAt - Date.now();
+      if (remaining <= 0) void initialize();
+      else retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        resumeOrPause();
+      }, remaining);
+      return;
+    }
+    if (!attempt && !startFrame && dataUrl) {
       // Give the static wallpaper and theme a paint before preparing GPU resources.
       startFrame = window.requestAnimationFrame(() => {
         startFrame = window.requestAnimationFrame(() => {
@@ -359,12 +413,26 @@ export function mountParallaxWallpaper({
   function onResize() { layout = undefined; schedule(); }
   function syncSidebars() { crops = undefined; schedule(); }
 
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    clearRetryTimer();
+    window.removeEventListener('pointermove', onPointerMove, { capture: true });
+    root.removeEventListener('pointerleave', onPointerLeave);
+    window.removeEventListener('blur', onWindowBlur);
+    window.removeEventListener('deviceorientation', onOrientation);
+    window.removeEventListener('resize', onResize);
+    stopReducedMotionListener();
+    document.removeEventListener('visibilitychange', resumeOrPause);
+    disposeAttempt();
+  }
+
   window.addEventListener('pointermove', onPointerMove, { passive: true, capture: true });
   root.addEventListener('pointerleave', onPointerLeave);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('deviceorientation', onOrientation, { passive: true });
   window.addEventListener('resize', onResize, { passive: true });
-  media?.addEventListener?.('change', resumeOrPause);
+  const stopReducedMotionListener = listenForReducedMotion(media, resumeOrPause);
   document.addEventListener('visibilitychange', resumeOrPause);
   resumeOrPause();
 
@@ -378,16 +446,13 @@ export function mountParallaxWallpaper({
       resumeOrPause();
     },
     syncSidebars,
-    dispose() {
-      lifetime.abort();
-      window.removeEventListener('pointermove', onPointerMove, { capture: true });
-      root.removeEventListener('pointerleave', onPointerLeave);
-      window.removeEventListener('blur', onWindowBlur);
-      window.removeEventListener('deviceorientation', onOrientation);
-      window.removeEventListener('resize', onResize);
-      media?.removeEventListener?.('change', resumeOrPause);
-      document.removeEventListener('visibilitychange', resumeOrPause);
-      disposeRenderer();
+    retryNow() {
+      if (disposed || !strength || retryAt === undefined) return;
+      clearRetryTimer();
+      retryCount = 0;
+      retryAt = Date.now();
+      resumeOrPause();
     },
+    dispose,
   };
 }

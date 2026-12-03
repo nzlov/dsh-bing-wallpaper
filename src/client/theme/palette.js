@@ -15,6 +15,7 @@ export { normalizeStrength, backgroundAlpha } from '../wallpaper/wallpaper-visib
 export const PALETTE_MODES = Object.freeze(['content', 'tonal-spot', 'fruit-salad', 'rainbow', 'monochrome', 'vibrant', 'faithful', 'soft', 'dysfunctional', 'muted']);
 export const TEXT_COLOR_MODES = Object.freeze(['theme', 'high-contrast']);
 export const RESOLUTIONS = Object.freeze(['1080p', '2k', '4k']);
+export const MARKETS = Object.freeze(['zh-CN', 'en-US', 'nasa']);
 const { filterMode, filterAmounts } = wallpaperFilters.normalize();
 const parallaxDefaults = normalizeParallax();
 const sidebarDefaults = () => {
@@ -33,7 +34,7 @@ export function normalizeSettings(input = {}) {
   return {
     enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
     dynamic: typeof input.dynamic === 'boolean' ? input.dynamic : true,
-    market: ['zh-CN', 'en-US'].includes(input.market) ? input.market : DEFAULTS.market,
+    market: MARKETS.includes(input.market) ? input.market : DEFAULTS.market,
     resolution: RESOLUTIONS.includes(input.resolution) ? input.resolution : DEFAULTS.resolution,
     paletteMode: PALETTE_MODES.includes(input.paletteMode) ? input.paletteMode : DEFAULTS.paletteMode,
     textColorMode: TEXT_COLOR_MODES.includes(input.textColorMode) ? input.textColorMode : DEFAULTS.textColorMode,

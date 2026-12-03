@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, PALETTE_PATH, SCENE_PATH, MARKET, RESOLUTION, isBingImageId, isBingMarket, isBingResolution } from './bing-source.js'
+import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, PALETTE_PATH, SCENE_PATH, MARKET, RESOLUTION, isBingMarket, isBingResolution, isWallpaperImageId } from './bing-source.js'
 import { DEFAULT_SETTINGS_PATH } from '../shared/default-settings.js'
 import { createDefaultSettingsHandler } from './default-settings.js'
 import { bootThemeInjection } from '../shared/boot-theme.js'
@@ -90,7 +90,7 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
         return response(request, 503, { error: 'SHARP renderer unavailable' })
       }
     }
-    const allowedKeys = kind === 'daily' ? [...SOURCE_QUERY, 'deferPalette'] : kind === 'scene' ? [...IMAGE_QUERY, 'v'] : IMAGE_QUERY
+    const allowedKeys = kind === 'daily' ? [...SOURCE_QUERY, 'deferPalette', 'force'] : kind === 'scene' ? [...IMAGE_QUERY, 'v'] : IMAGE_QUERY
     if ([...url.searchParams.keys()].some(name => !allowedKeys.includes(name))
       || allowedKeys.some(name => url.searchParams.getAll(name).length > 1)) {
       return response(request, 400, { error: 'Invalid query' })
@@ -103,7 +103,8 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
       const deferPalette = url.searchParams.get('deferPalette')
       if (deferPalette !== null && deferPalette !== '1') return response(request, 400, { error: 'Invalid palette mode' })
       try {
-        const metadata = await waitFor(source.daily(market, resolution, { deferPalette: deferPalette === '1' }), request.signal)
+        const force = url.searchParams.get('force') === '1'
+        const metadata = await waitFor(source.daily(market, resolution, { deferPalette: deferPalette === '1', force }), request.signal)
         return response(request, 200, {
           ...metadata,
           ...(depth?.available ? { parallaxAvailable: true } : {}),
@@ -115,7 +116,7 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
       }
     }
     const id = url.searchParams.get('id')
-    if (!isBingImageId(id)) return response(request, 400, { error: 'Invalid Bing image ID' })
+    if (!isWallpaperImageId(id, market)) return response(request, 400, { error: 'Invalid Bing image ID' })
     const image = source.image(id, market, resolution)
     if (!image) return response(request, 404, { error: 'Image not cached; refresh daily metadata first' })
     if (kind === 'palette') {

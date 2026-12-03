@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, PALETTE_PATH, SCENE_PATH, isBingImageId } from '../src/server/bing-source.js'
+import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, NASA_PAGE_URL, PALETTE_PATH, SCENE_PATH, isBingImageId, isNasaImageId, isWallpaperImageId } from '../src/server/bing-source.js'
 import { encodeDepthPayload } from '../src/server/depth-service.js'
 import { apply, createResources, inject, SHARP_ASSET_PATH } from '../src/server/index.js'
 
@@ -127,6 +127,79 @@ test('archive failure preserves old snapshot and initial failure is negatively c
   cold.dispose()
 })
 
+test('only force=1 bypasses cold backoff and fresh metadata without redownloading the same image', async t => {
+  let clock = 0, offline = true
+  const calls = []
+  const source = createBingSource({ now: () => clock, async fetchImpl(url) {
+    calls.push(url)
+    if (offline) throw new Error('offline')
+    return url === ARCHIVE_URL ? json(archive()) : jpeg()
+  } })
+  t.after(() => source.dispose())
+  const api = resources(source)
+  const daily = query => api.daily(request(`${DAILY_PATH}${query}`))
+  const cold = await daily('')
+  assert.equal(cold.status, 502)
+  assert.match(cold.headers.get('cache-control'), /no-store/)
+  assert.equal(cold.headers.get('retry-after'), '60')
+  offline = false
+  clock = 59_999
+  assert.equal((await daily('')).status, 502)
+  assert.equal((await daily('?force=true')).status, 502)
+  assert.equal((await daily('?force=1&force=1')).status, 400)
+  assert.deepEqual(calls, [ARCHIVE_URL])
+
+  const recovered = await daily('?force=1&deferPalette=1')
+  assert.equal(recovered.status, 200)
+  assert.match(recovered.headers.get('cache-control'), /no-store/)
+  const metadata = await recovered.json()
+  const bytes = source.image(ID).bytes
+  clock++
+  assert.equal((await daily('')).status, 200)
+  assert.equal(calls.length, 3)
+  assert.deepEqual(await (await daily('?force=1')).json(), metadata)
+  assert.equal(calls.length, 4)
+  assert.equal(calls.at(-1), ARCHIVE_URL)
+  assert.equal(source.image(ID).bytes, bytes)
+})
+
+test('forced and passive requests share pending upstream work in both orders', async t => {
+  let clock = 0
+  let archives = 0, downloads = 0, gate = deferred()
+  const source = createBingSource({ now: () => clock, async fetchImpl(url) {
+    if (url === ARCHIVE_URL) {
+      archives++
+      await gate.promise
+      return json(archive())
+    }
+    downloads++
+    return jpeg()
+  } })
+  t.after(() => { gate.resolve(); source.dispose() })
+  const api = resources(source)
+  const passive = () => api.daily(request(DAILY_PATH))
+  const force = () => api.daily(request(`${DAILY_PATH}?force=1`))
+  const cold = [passive(), force()]
+  assert.equal(archives, 1)
+  gate.resolve()
+  for (const result of await Promise.all(cold)) assert.equal(result.status, 200)
+
+  clock++
+  gate = deferred()
+  const refresh = force()
+  const joined = passive()
+  const concurrent = force()
+  assert.equal(archives, 2)
+  let finished = false
+  void joined.then(() => { finished = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false, 'passive request waits for a forced recheck of a fresh snapshot')
+  gate.resolve()
+  for (const result of await Promise.all([refresh, joined, concurrent])) assert.equal(result.status, 200)
+  assert.equal(archives, 2)
+  assert.equal(downloads, 1)
+})
+
 test('same ID reuses JPEG and only current plus previous admitted ID remains', async () => {
   let clock = 0, id = ID, imageCalls = 0
   const source = createBingSource({ now: () => clock, refreshMs: 10, fetchImpl: async url => {
@@ -239,6 +312,16 @@ test('both markets refuse redirects and substituted response URLs for metadata a
       })
     }
   }
+})
+
+test('upstream metadata and image requests default to a 30-second timeout', async t => {
+  const setTimeout = t.mock.method(globalThis, 'setTimeout')
+  const { source } = fixture()
+  t.after(() => source.dispose())
+
+  await source.daily()
+
+  assert.deepEqual(setTimeout.mock.calls.map(call => call.arguments[1]), [30_000, 30_000])
 })
 
 test('timeout aborts stalled upstream headers and stalled response bodies', async t => {
@@ -811,4 +894,140 @@ test('dispose aborts both markets and clears both populated caches without publi
     assert.equal(source.image(ID, market), undefined)
     await assert.rejects(source.daily(market), /disposed/)
   }
+})
+
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])
+const nasaHtml = ({
+  img = 'https://www.nasa.gov/wp-content/uploads/2026/12/iss075e0279522orig.jpg',
+  caption = 'Progress 97 approaches NASA&#039;s &quot;orbiting lab&quot; &amp; crew.',
+  link = 'https://www.nasa.gov/image-article/approach-above-africa/',
+  og = 'https://www.nasa.gov/wp-content/uploads/2019/08/fallback.jpg',
+  includeItem = true,
+} = {}) => `<!doctype html><html><head>${og ? `<meta property="og:image" content="${og}" />` : ''}</head><body>${
+  includeItem ? `<div class="hds-gallery-item-single hds-gallery-image"><a class="hds-gallery-item-link hds-gallery-image-link" href="${link}"><div class="hds-gallery-item-overlay"><div class="hds-gallery-item-caption hds-gallery-image-caption">${caption}</div></div><img src="${img}" alt="space" loading="lazy" /></a></div>` : ''
+}</body></html>`
+
+test('NASA ID allowlist and cross-market validation reject forged or mismatched IDs', () => {
+  const validNasa = 'NASA.0123456789abcdef.jpg'
+  assert.ok(isNasaImageId(validNasa))
+  assert.ok(isNasaImageId('NASA.abcdef0123456789.png'))
+  assert.ok(isNasaImageId('NASA.fedcba9876543210.webp'))
+  assert.ok(isWallpaperImageId(validNasa, 'nasa'))
+  assert.equal(isWallpaperImageId(ID, 'nasa'), false)
+  assert.equal(isWallpaperImageId(validNasa, 'zh-CN'), false)
+  assert.equal(isWallpaperImageId(validNasa, 'en-US'), false)
+  for (const bad of [null, '', ID, 'NASA.0123456789abcdef.svg', 'NASA.0123456789abcde.jpg',
+    'NASA.0123456789ABCDEF.jpg', 'NASA.../secret.jpg', `${validNasa}&x=1`]) {
+    assert.equal(isNasaImageId(bad), false, String(bad))
+  }
+})
+
+test('NASA daily source parses image-of-the-day HTML, supports resolutions and PNG, and stays isolated from Bing', async () => {
+  const calls = []
+  const fixedNow = Date.UTC(2026, 11, 3, 2, 0, 0)
+  const source = createBingSource({
+    now: () => fixedNow,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      if (url === NASA_PAGE_URL) return new Response(nasaHtml(), { headers: { 'content-type': 'text/html; charset=utf-8' } })
+      if (url.includes('iss075e0279522orig.jpg')) return jpeg()
+      return new Response('unexpected', { status: 404 })
+    },
+  })
+  const api = resources(source)
+  const daily1080 = await (await api.daily(request(`${DAILY_PATH}?market=nasa`))).json()
+  assert.equal(daily1080.market, 'nasa')
+  assert.equal(daily1080.date, '2026-12-03')
+  assert.equal(daily1080.title, 'Progress 97 approaches NASA\'s "orbiting lab" & crew.')
+  assert.equal(daily1080.copyright, '')
+  assert.equal(daily1080.copyrightUrl, 'https://www.nasa.gov/image-article/approach-above-africa/')
+  assert.match(daily1080.imageUrl, /^\/bing-daily-theme\/api\/image\?market=nasa&id=NASA\.[a-f0-9]{16}\.jpg$/)
+  assert.equal(daily1080.resolution, undefined)
+  assert.deepEqual(calls.map(call => call.url), [
+    NASA_PAGE_URL,
+    'https://www.nasa.gov/wp-content/uploads/2026/12/iss075e0279522orig.jpg?w=1920',
+  ])
+  for (const { init } of calls) {
+    assert.equal(init.method, 'GET')
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.credentials, 'omit')
+  }
+  const nasaId = new URL(`http://x${daily1080.imageUrl}`).searchParams.get('id')
+  assert.equal((await api.image(request(daily1080.imageUrl))).status, 200)
+  assert.equal((await api.image(request(`${IMAGE_PATH}?id=${nasaId}`))).status, 400, 'Bing route rejects NASA ID')
+  assert.equal((await api.image(request(`${IMAGE_PATH}?market=nasa&id=${ID}`))).status, 400, 'NASA route rejects Bing ID')
+
+  const daily4k = await (await api.daily(request(`${DAILY_PATH}?market=nasa&resolution=4k`))).json()
+  assert.equal(daily4k.resolution, '4k')
+  assert.equal(daily4k.imageUrl, `${IMAGE_PATH}?market=nasa&resolution=4k&id=${nasaId}`)
+  assert.equal(calls.at(-1).url, 'https://www.nasa.gov/wp-content/uploads/2026/12/iss075e0279522orig.jpg?w=3840')
+  source.dispose()
+
+  const pngSource = createBingSource({
+    now: () => fixedNow,
+    fetchImpl: async url => {
+      if (url === NASA_PAGE_URL) {
+        return new Response(nasaHtml({
+          img: 'https://www.nasa.gov/wp-content/uploads/2026/11/cas-a-webb-miri.png',
+          link: 'javascript:alert(1)',
+        }), { headers: { 'content-type': 'text/html' } })
+      }
+      return new Response(PNG, { headers: { 'content-type': 'image/png' } })
+    },
+  })
+  const pngApi = resources(pngSource)
+  const pngMeta = await (await pngApi.daily(request(`${DAILY_PATH}?market=nasa&resolution=2k`))).json()
+  assert.match(pngMeta.imageUrl, /^\/bing-daily-theme\/api\/image\?market=nasa&resolution=2k&id=NASA\.[a-f0-9]{16}\.png$/)
+  assert.equal(pngMeta.copyrightUrl, NASA_PAGE_URL)
+  const pngResponse = await pngApi.image(request(pngMeta.imageUrl))
+  assert.equal(pngResponse.status, 200)
+  assert.equal(pngResponse.headers.get('content-type'), 'image/png')
+  assert.deepEqual(new Uint8Array(await pngResponse.arrayBuffer()), PNG)
+  pngSource.dispose()
+})
+
+test('NASA falls back to og:image when primary download fails and rejects unsafe origins, redirects and oversized pages', async () => {
+  const calls = []
+  const fallbackSource = createBingSource({
+    now: () => Date.UTC(2026, 11, 3),
+    fetchImpl: async url => {
+      calls.push(url)
+      if (url === NASA_PAGE_URL) return new Response(nasaHtml(), { headers: { 'content-type': 'text/html' } })
+      if (url.includes('iss075e0279522orig.jpg')) return new Response('offline', { status: 503 })
+      if (url.includes('fallback.jpg')) return jpeg()
+      return new Response('unexpected', { status: 404 })
+    },
+  })
+  const fallbackData = await fallbackSource.daily('nasa')
+  assert.match(fallbackData.imageUrl, /^\/bing-daily-theme\/api\/image\?market=nasa&id=NASA\.[a-f0-9]{16}\.jpg$/)
+  assert.deepEqual(calls, [
+    NASA_PAGE_URL,
+    'https://www.nasa.gov/wp-content/uploads/2026/12/iss075e0279522orig.jpg?w=1920',
+    'https://www.nasa.gov/wp-content/uploads/2019/08/fallback.jpg?w=1920',
+  ])
+  fallbackSource.dispose()
+
+  const unsafeSource = createBingSource({
+    fetchImpl: async () => new Response(nasaHtml({
+      img: 'https://evil.test/wp-content/uploads/2026/12/x.jpg',
+      og: 'http://www.nasa.gov/wp-content/uploads/2026/12/y.jpg',
+    }), { headers: { 'content-type': 'text/html' } }),
+  })
+  await assert.rejects(unsafeSource.daily('nasa'), /Missing NASA image/)
+  unsafeSource.dispose()
+
+  const oversized = createBingSource({
+    nasaMetadataMaxBytes: 32,
+    fetchImpl: async () => new Response(nasaHtml(), { headers: { 'content-type': 'text/html' } }),
+  })
+  await assert.rejects(oversized.daily('nasa'), /size limit/)
+  oversized.dispose()
+
+  const badMagic = createBingSource({
+    fetchImpl: async url => url === NASA_PAGE_URL
+      ? new Response(nasaHtml({ og: '' }), { headers: { 'content-type': 'text/html' } })
+      : new Response('not a png', { headers: { 'content-type': 'image/png' } }),
+  })
+  await assert.rejects(badMagic.daily('nasa'), /Invalid NASA image/)
+  badMagic.dispose()
 })
