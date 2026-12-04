@@ -433,10 +433,12 @@ ${PALETTE_PREVIEW_CSS}
         const mainBase = visibilityMatte.replace(/^rgba\((\d+, \d+, \d+), [^)]+\)$/, 'rgb($1)');
         const { base, matte } = sidebarColors(colors, s.scheme);
         const sidebars = sidebarBackgroundCSS({ settings: s.settings, image, overlays: [], matte, base });
-        const parallaxCanvas = parallaxUrl ? '[data-bdt-sidebar-image]>[data-bdt-sidebar-canvas]{display:block;width:100%;height:100%;pointer-events:none}' : '';
-        const opaqueParallax = parallaxUrl && parallaxMode === 'depth'
-          ? 'html[data-bdt-parallax-active]::before{display:none}html[data-bdt-parallax-active] [data-bdt-sidebar-image]{background-image:none!important}' : '';
-        return h('style', null, `html{background-color:${mainBase};background-image:none}${filter}${SHELL_WALLPAPER_CSS}${sidebars}${parallaxCanvas}${opaqueParallax}${active ? WEATHER_LAYOUT_CSS : ''}${s.settings.dynamic ? MARKETPLACE_THEME_CSS : ''}${s.settings.dynamic && s.settings.systemTweaks ? SYSTEM_TWEAKS_CSS : ''}${pluginPageCSS(s.settings.dynamic)}`);
+        const parallaxCSS = parallaxUrl ? `
+[data-bdt-sidebar-image]>[data-bdt-sidebar-canvas]{display:block;width:100%;height:100%;pointer-events:none}
+html[data-bdt-parallax-active]::before{display:none}
+html[data-bdt-parallax-active] [data-bdt-sidebar-image]{background-image:none!important}
+` : '';
+        return h('style', null, `html{background-color:${mainBase};background-image:none}${filter}${SHELL_WALLPAPER_CSS}${sidebars}${parallaxCSS}${active ? WEATHER_LAYOUT_CSS : ''}${s.settings.dynamic ? MARKETPLACE_THEME_CSS : ''}${s.settings.dynamic && s.settings.systemTweaks ? SYSTEM_TWEAKS_CSS : ''}${pluginPageCSS(s.settings.dynamic)}`);
       }
       function WeatherForm({ config, observation, status, row }) {
         const [draft, setDraft] = React.useState(config);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -180,7 +181,35 @@ test('SHARP reuses the verified runtime from the former installer', async t => {
   assert.deepEqual(await reopened.load(image), scene)
 })
 
-test('SHARP loads tiled scenes above 1.5 million splats and rejects mismatched record counts', async t => {
+test('SHARP regenerates a valid scene from the tiled cache version', async t => {
+  const options = await fixture(t)
+  const identities = await Promise.all([options.python, options.checkpoint].map(async file => {
+    const info = await stat(file, { bigint: true })
+    return [file, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('\0')
+  }))
+  const oldVersion = JSON.stringify(['sharp-tiled-scene-v2', ...identities])
+  const imageHash = createHash('sha256').update(image).digest('hex')
+  const oldKey = createHash('sha256').update(oldVersion).update(imageHash).digest('hex')
+  const scenes = path.join(options.cacheDir, 'scenes')
+  await mkdir(scenes)
+  await writeFile(path.join(scenes, `${oldKey}.bdtscene`), encoded)
+
+  const regenerated = gzipSync(Buffer.alloc(32, 0x42))
+  let runs = 0
+  const service = createSharpSceneService({
+    ...options,
+    async run(_python, [, , , output]) {
+      runs++
+      await writeFile(output, Buffer.concat([header, regenerated]))
+    },
+  })
+  t.after(() => service.dispose())
+  assert.deepEqual(await service.load(image), { ...metadata, bytes: regenerated })
+  assert.deepEqual(await service.load(image), { ...metadata, bytes: regenerated })
+  assert.equal(runs, 1)
+})
+
+test('SHARP loads scenes above 1.5 million splats and rejects mismatched record counts', async t => {
   const options = await fixture(t)
   const count = 1_500_001
   const largeHeader = Buffer.from(header)

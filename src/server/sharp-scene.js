@@ -103,7 +103,7 @@ export function createSharpSceneService({
   const pythonIdentity = fileIdentity(python, constants.X_OK)
   const checkpointIdentity = fileIdentity(checkpoint, constants.R_OK)
   const configured = Boolean(pythonIdentity && checkpointIdentity)
-  const cacheVersion = JSON.stringify(['sharp-tiled-scene-v2', pythonIdentity, checkpointIdentity])
+  const cacheVersion = JSON.stringify(['sharp-full-image-scene-v3', pythonIdentity, checkpointIdentity])
   const sceneDir = path.join(cacheDir, 'scenes')
   const pending = new Map()
   const lifecycle = new AbortController()

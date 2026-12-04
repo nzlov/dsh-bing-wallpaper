@@ -78,6 +78,7 @@ export async function createSharpParallaxRenderer({
     if (gl.isContextLost()) throw new Error('SHARP WebGL context lost');
 
     renderer = new WebGLRenderer({ canvas, context: gl, ...webglOptions });
+    // Transparent gaps reveal the theme color while the static photo is hidden.
     renderer.setClearColor(0, 0);
     renderer.debug.onShaderError = () => { shaderFailed = true; };
     spark = new SparkRenderer({

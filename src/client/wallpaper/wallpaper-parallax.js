@@ -30,7 +30,7 @@ export function parallaxDataUrl(imageUrl, mode) {
   const isNasa = /^\/bing-daily-theme\/api\/image\?market=nasa&(?:resolution=(?:2k|4k)&)?id=NASA\.[a-f0-9]{16}\.(?:jpg|jpeg|png|webp)$/.test(imageUrl);
   if (!isBing && !isNasa) return '';
   if (!PARALLAX_MODES.includes(mode)) return '';
-  return imageUrl.replace('/api/image?', mode === 'depth' ? '/api/depth?' : '/api/scene?v=2&');
+  return imageUrl.replace('/api/image?', mode === 'depth' ? '/api/depth?' : '/api/scene?v=3&');
 }
 
 export const decodeWallpaperImage = createSharedLoad(async (url, signal) => {
@@ -234,8 +234,11 @@ export function mountParallaxWallpaper({
     canvas.style.width = `${renderWidth}px`;
     canvas.style.height = `${renderHeight}px`;
     canvas.style.filter = look?.filter || 'none';
-    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+    // SHARP resizes its drawing buffer once the GPU is ready for the new frame.
+    if (config.settings?.parallaxMode !== 'sharp') {
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+    }
     crops = undefined;
   }
 
@@ -284,12 +287,12 @@ export function mountParallaxWallpaper({
       schedule();
       return;
     }
-    setActive(true);
     crops ??= measureSidebarCrops();
     for (const { context, width, height, copy } of crops) {
       context.clearRect(0, 0, width, height);
       if (copy) context.drawImage(canvas, ...copy);
     }
+    setActive(true);
   }
 
   function step(now) {
