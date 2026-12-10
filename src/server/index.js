@@ -45,6 +45,7 @@ const RESOURCE_PATHS = {
 }
 const SOURCE_QUERY = ['market', 'resolution']
 const IMAGE_QUERY = [...SOURCE_QUERY, 'id']
+const SCENE_RETRY_HEADERS = { 'retry-after': '5' }
 
 function waitFor(promise, signal) {
   if (signal.aborted) return Promise.reject(signal.reason)
@@ -143,7 +144,9 @@ export function createResources({
     if (kind === 'scene') {
       if (!sharp?.available) return response(request, 501, { error: 'SHARP must be configured on the server' })
       try {
-        const { bytes, width, height, focalPx, nearDepth } = await waitFor(sharp.load(image.bytes), request.signal)
+        const scene = await waitFor(sharp.getOrStart(image.bytes), request.signal)
+        if (!scene) return response(request, 202, { status: 'generating' }, SCENE_RETRY_HEADERS)
+        const { bytes, width, height, focalPx, nearDepth } = scene
         return binaryResponse(request, bytes, 'application/octet-stream', 3600, {
           'content-encoding': 'gzip',
           'x-bdt-scene-width': String(width),
@@ -153,7 +156,7 @@ export function createResources({
         })
       } catch {
         if (request.signal.aborted) return response(request, 408, { error: 'Request cancelled' })
-        return response(request, 503, { error: 'SHARP scene unavailable; please retry later' }, { 'retry-after': '5' })
+        return response(request, 503, { error: 'SHARP scene unavailable; please retry later' }, SCENE_RETRY_HEADERS)
       }
     }
     if (kind === 'depth') {

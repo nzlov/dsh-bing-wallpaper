@@ -4,8 +4,125 @@ import { setImmediate } from 'node:timers/promises';
 import { loadParallaxData, ParallaxDataError } from '../src/client/wallpaper/parallax-data.js';
 
 const depthUrl = '/bing-daily-theme/api/depth?id=OHR.Test_1920x1080.jpg';
-const sceneUrl = '/bing-daily-theme/api/scene?v=2&id=OHR.Test_1920x1080.jpg';
+const sceneUrl = '/bing-daily-theme/api/scene?v=3&resolution=4k&id=OHR.Test_1920x1080.jpg';
 const signal = () => new AbortController().signal;
+
+function generatingResponse(retryAfter) {
+  return Response.json({ status: 'generating' }, {
+    status: 202,
+    headers: retryAfter === undefined ? {} : { 'Retry-After': retryAfter },
+  });
+}
+
+test('scene polling waits for Retry-After and returns only the completed scene', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: new Date('2026-12-03T08:00:00Z') });
+  const pending = [
+    generatingResponse('2'),
+    generatingResponse('Thu, 03 Dec 2026 08:00:05 GMT'),
+    generatingResponse('0'),
+    generatingResponse(),
+  ];
+  const pendingReads = pending.map(response => t.mock.method(response, 'arrayBuffer'));
+  const scene = new Response(new Uint8Array([1, 2, 3]), {
+    headers: { 'x-bdt-scene-width': '3840' },
+  });
+  const responses = [...pending, scene];
+  const fetchImpl = t.mock.fn(async () => responses.shift());
+  const request = loadParallaxData(sceneUrl, signal(), fetchImpl);
+
+  for (const [index, delay] of [2000, 3000, 5000, 5000].entries()) {
+    await setImmediate();
+    t.mock.timers.tick(delay - 1);
+    await setImmediate();
+    assert.equal(fetchImpl.mock.callCount(), index + 1);
+    t.mock.timers.tick(1);
+  }
+  await setImmediate();
+  assert.equal(fetchImpl.mock.callCount(), 5);
+  const result = await request;
+  assert.deepEqual(new Uint8Array(result.bytes), new Uint8Array([1, 2, 3]));
+  assert.equal(result.headers, scene.headers);
+  for (const read of pendingReads) assert.equal(read.mock.callCount(), 0);
+  assert.ok(pending.every(response => response.bodyUsed));
+});
+
+test('scene polling is shared and retains the initial request priority', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const responses = [generatingResponse('5'), new Response('render data')];
+  const fetchImpl = t.mock.fn(async () => responses.shift());
+  const prefetch = new AbortController();
+  const first = loadParallaxData(sceneUrl, prefetch.signal, fetchImpl, 'low');
+  await setImmediate();
+  const renderer = loadParallaxData(sceneUrl, signal(), fetchImpl);
+  const another = loadParallaxData(sceneUrl, signal(), fetchImpl);
+  prefetch.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  assert.equal(fetchImpl.mock.callCount(), 1);
+
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.equal(fetchImpl.mock.callCount(), 2);
+  assert.equal(await renderer, await another);
+  const [[firstUrl, firstOptions], [nextUrl, nextOptions]] = fetchImpl.mock.calls.map(call => call.arguments);
+  assert.equal(firstUrl, sceneUrl);
+  assert.equal(nextUrl, sceneUrl);
+  assert.equal(nextOptions.credentials, 'same-origin');
+  assert.equal(firstOptions.priority, 'low');
+  assert.equal(nextOptions.priority, 'low');
+  assert.equal(firstOptions.signal, nextOptions.signal);
+  assert.equal(nextOptions.signal.aborted, false);
+});
+
+test('scene polling stops when every consumer aborts and a later load can start', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const responses = [generatingResponse('5'), new Response('render data')];
+  const fetchImpl = t.mock.fn(async () => responses.shift());
+  const first = new AbortController(), second = new AbortController();
+  const a = loadParallaxData(sceneUrl, first.signal, fetchImpl);
+  const b = loadParallaxData(sceneUrl, second.signal, fetchImpl);
+  await setImmediate();
+
+  first.abort();
+  second.abort();
+  await Promise.all([
+    assert.rejects(a, error => error === first.signal.reason),
+    assert.rejects(b, error => error === second.signal.reason),
+  ]);
+  assert.equal(fetchImpl.mock.calls[0].arguments[1].signal.aborted, true);
+  assert.equal(fetchImpl.mock.callCount(), 1);
+
+  const replacement = loadParallaxData(sceneUrl, signal(), fetchImpl);
+  await setImmediate();
+  assert.equal(fetchImpl.mock.callCount(), 2);
+  assert.equal(new TextDecoder().decode((await replacement).bytes), 'render data');
+  t.mock.timers.tick(10000);
+  await setImmediate();
+  assert.equal(fetchImpl.mock.callCount(), 2);
+});
+
+test('a genuine HTTP failure ends scene polling and preserves retry information', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const failure = new Response('temporarily unavailable', {
+    status: 503, headers: { 'Retry-After': '9' },
+  });
+  const responses = [generatingResponse('5'), failure];
+  const fetchImpl = t.mock.fn(async () => responses.shift());
+  const request = loadParallaxData(sceneUrl, signal(), fetchImpl);
+  const rejection = assert.rejects(request, {
+    name: 'ParallaxDataError', status: 503, retryAfterMs: 9000, retryable: true,
+  });
+  // Observe an early failure while letting the timer advance.
+  void rejection.catch(() => {});
+  await setImmediate();
+
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.equal(fetchImpl.mock.callCount(), 2);
+  await rejection;
+  assert.equal(failure.bodyUsed, true);
+  t.mock.timers.tick(30000);
+  assert.equal(fetchImpl.mock.callCount(), 2);
+});
 
 test('parallax HTTP failures retain their status and bounded Retry-After delay', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-03T08:00:00Z') });

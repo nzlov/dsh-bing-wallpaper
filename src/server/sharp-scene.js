@@ -9,6 +9,8 @@ import { defaultCacheDir, hashImageBytes } from './depth-service.js'
 const SCRIPT = fileURLToPath(new URL('./render-sharp.py', import.meta.url))
 const SCENE_HEADER_BYTES = 32
 const CHECKPOINT_NAME = 'sharp_2572gikvuh.pt'
+const FAILURE_COOLDOWN_MS = 10_000
+const MAX_SCENE_FAILURES = 32
 
 function fileIdentity(file, mode) {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return null
@@ -105,10 +107,12 @@ export function createSharpSceneService({
   const configured = Boolean(pythonIdentity && checkpointIdentity)
   const cacheVersion = JSON.stringify(['sharp-full-image-scene-v3', pythonIdentity, checkpointIdentity])
   const sceneDir = path.join(cacheDir, 'scenes')
-  const pending = new Map()
+  const active = new Map()
+  const failedUntil = new Map()
   const lifecycle = new AbortController()
   const { signal } = lifecycle
   let queue = Promise.resolve()
+  let pendingCount = 0
 
   async function pruneDisk(current) {
     try {
@@ -136,6 +140,7 @@ export function createSharpSceneService({
       const input = path.join(job, 'input.jpg')
       const output = path.join(job, 'scene.bdtscene')
       await writeFile(input, imageBytes, { mode: 0o600 })
+      signal.throwIfAborted()
       await run(python, ['-I', SCRIPT, input, output, checkpoint], { signal })
       const scene = await readScene(output)
       if (!scene) throw new Error('SHARP returned an invalid scene')
@@ -149,37 +154,82 @@ export function createSharpSceneService({
     }
   }
 
-  async function readOrGenerate(imageBytes, file) {
+  async function readCached(file) {
     const scene = await readScene(file)
-    signal.throwIfAborted()
     if (scene) {
       const now = new Date()
       await utimes(file, now, now).catch(() => {})
-      return scene
     }
-    // One model process at a time, including when different photos miss the disk cache.
-    const generation = queue.then(() => generate(imageBytes, file))
+    return scene
+  }
+
+  function enqueue(key, imageBytes, file) {
+    if (pendingCount >= maxPending) throw new Error('SHARP generation queue is full')
+    pendingCount++
+    // One model process at a time, shared by HTTP and blocking readers.
+    const generation = queue.then(async () => {
+      try {
+        const scene = await generate(imageBytes, file)
+        failedUntil.delete(key)
+        return scene
+      } catch (error) {
+        if (!signal.aborted) {
+          console.warn('[dsh-bing-wallpaper] SHARP scene generation failed. %s', error?.message ?? String(error))
+          failedUntil.delete(key)
+          failedUntil.set(key, Date.now() + FAILURE_COOLDOWN_MS)
+          if (failedUntil.size > MAX_SCENE_FAILURES) failedUntil.delete(failedUntil.keys().next().value)
+        }
+        throw error
+      } finally {
+        pendingCount--
+        active.delete(key)
+      }
+    })
     queue = generation.catch(() => {})
     return generation
   }
 
+  async function loadScene(imageBytes, blocking) {
+    signal.throwIfAborted()
+    if (!configured) throw new Error('SHARP is unavailable')
+    if (!(imageBytes instanceof Uint8Array) || imageBytes.length === 0) throw new Error('Invalid image bytes')
+    const key = createHash('sha256').update(cacheVersion).update(hashImageBytes(imageBytes)).digest('hex')
+    const file = path.join(sceneDir, `${key}.bdtscene`)
+    let entry = active.get(key)
+    if (!entry) {
+      entry = { cached: readCached(file), readers: 0 }
+      active.set(key, entry)
+    }
+    entry.readers++
+    try {
+      const cached = await entry.cached
+      signal.throwIfAborted()
+      if (cached) {
+        failedUntil.delete(key)
+        return cached
+      }
+      if (!entry.generation) {
+        // Keep a failed job visible to polling for longer than one Retry-After interval.
+        if (!blocking && failedUntil.get(key) > Date.now()) throw new Error('SHARP scene generation failed')
+        entry.generation = enqueue(key, imageBytes, file)
+      }
+    } finally {
+      // Keep a single cache check until its readers have had a chance to join the job.
+      if (--entry.readers === 0 && !entry.generation) active.delete(key)
+    }
+    if (!blocking) return null
+    const scene = await entry.generation
+    signal.throwIfAborted()
+    return scene
+  }
+
   return {
     get available() { return configured && !signal.aborted },
-    async load(imageBytes) {
-      signal.throwIfAborted()
-      if (!configured) throw new Error('SHARP is unavailable')
-      if (!(imageBytes instanceof Uint8Array) || imageBytes.length === 0) throw new Error('Invalid image bytes')
-      const key = createHash('sha256').update(cacheVersion).update(hashImageBytes(imageBytes)).digest('hex')
-      let task = pending.get(key)
-      if (!task) {
-        if (pending.size >= maxPending) throw new Error('SHARP generation queue is full')
-        task = readOrGenerate(imageBytes, path.join(sceneDir, `${key}.bdtscene`)).finally(() => { pending.delete(key) })
-        pending.set(key, task)
-      }
-      const scene = await task
-      signal.throwIfAborted()
-      return scene
+    load: imageBytes => loadScene(imageBytes, true),
+    getOrStart: imageBytes => loadScene(imageBytes, false),
+    dispose() {
+      lifecycle.abort(new Error('SHARP service disposed'))
+      failedUntil.clear()
     },
-    dispose() { lifecycle.abort(new Error('SHARP service disposed')) },
   }
 }

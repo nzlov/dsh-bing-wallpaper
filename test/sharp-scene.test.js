@@ -60,7 +60,48 @@ test('SHARP coalesces concurrent generation, publishes only complete scenes, and
   service.dispose()
   const reopened = createSharpSceneService({ ...options, run: () => assert.fail('reran a cached prediction') })
   t.after(() => reopened.dispose())
+  assert.deepEqual(await reopened.getOrStart(image), scene)
   assert.deepEqual(await reopened.load(image), scene)
+})
+
+test('SHARP admits disk hits and shared work when the generation queue is full', { timeout: 5000 }, async t => {
+  const options = await fixture(t)
+  const activeImage = Buffer.from([1])
+  const queuedImage = Buffer.from([2])
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const inputs = []
+  const service = createSharpSceneService({
+    ...options,
+    maxPending: 2,
+    async run(_python, [, , input, output], { signal }) {
+      const data = await readFile(input)
+      inputs.push(data)
+      if (data.equals(activeImage)) {
+        started.resolve()
+        await finish.promise
+        signal.throwIfAborted()
+      }
+      await writeFile(output, encoded)
+    },
+  })
+  t.after(() => { service.dispose(); finish.resolve() })
+  await service.load(image)
+
+  assert.equal(await service.getOrStart(activeImage), null)
+  await started.promise
+  assert.deepEqual(await Promise.all([
+    service.getOrStart(queuedImage),
+    service.getOrStart(Buffer.from(queuedImage)),
+    service.getOrStart(Buffer.from(activeImage)),
+    service.getOrStart(Buffer.from(image)),
+  ]), [null, null, null, scene])
+  await assert.rejects(service.getOrStart(Buffer.from([3])), /queue is full/)
+  assert.deepEqual(inputs, [image, activeImage])
+  finish.resolve()
+  assert.deepEqual(await service.load(queuedImage), scene)
+  assert.deepEqual(inputs, [image, activeImage, queuedImage])
+  assert.deepEqual(await service.getOrStart(activeImage), scene)
 })
 
 test('SHARP retries invalid output and regenerates corrupted disk scenes', async t => {

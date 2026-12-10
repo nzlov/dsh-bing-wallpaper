@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import { deflateSync, gunzipSync, gzipSync } from 'node:zlib'
 import jpeg from 'jpeg-js'
 import { createBingSource, DAILY_PATH, SCENE_PATH } from '../src/server/bing-source.js'
 import { createResources, SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '@nzlov/dsh-bing-wallpaper'
 import { createImageAnalyzer } from '../src/server/image-analysis.js'
+import { createSharpSceneService } from '../src/server/sharp-scene.js'
 
 const id = 'OHR.Palette_ZH-CN_1920x1080.jpg'
 const pixels = Buffer.from(Array.from({ length: 24 * 16 }, () => [208, 41, 28, 255]).flat())
@@ -103,22 +107,58 @@ test('image analyzer shares a SHA-256 task across byte-identical buffers and rel
   await assert.rejects(retry)
 })
 
-test('SHARP exposes gzip model data and camera metadata for the current owner wallpaper', async () => {
-  const wanted = `${SCENE_PATH}?id=${id}`
-  const splat = Buffer.alloc(32)
-  const compressed = gzipSync(splat)
+const sceneUrl = `${SCENE_PATH}?v=3&resolution=4k&id=${id}`
+const splat = Buffer.alloc(32)
+const compressed = gzipSync(splat)
+const sceneHeader = Buffer.alloc(32)
+sceneHeader.write('BDS1')
+sceneHeader.writeUInt32LE(1920, 4)
+sceneHeader.writeUInt32LE(1080, 8)
+sceneHeader.writeDoubleLE(1260.5, 12)
+sceneHeader.writeDoubleLE(1.5, 20)
+sceneHeader.writeUInt32LE(1, 28)
+const sceneFile = Buffer.concat([sceneHeader, compressed])
+
+async function sharpFixture(t, run) {
+  const cacheDir = await mkdtemp(path.join(os.tmpdir(), 'bdt-scene-route-'))
+  const checkpoint = path.join(cacheDir, 'model.pt')
+  await writeFile(checkpoint, 'fixture weights')
+  const sharp = createSharpSceneService({ python: process.execPath, checkpoint, cacheDir, run })
+  t.after(async () => {
+    sharp.dispose()
+    await rm(cacheDir, { recursive: true, force: true })
+  })
+  return sharp
+}
+
+async function assertGenerating(response) {
+  assert.equal(response.status, 202)
+  assert.equal(response.headers.get('retry-after'), '5')
+  assert.equal(response.headers.get('cache-control'), 'private, no-store')
+  assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8')
+  assert.deepEqual(await response.json(), { status: 'generating' })
+}
+
+test('SHARP reports pending and serves gzip with camera metadata after shared generation', { timeout: 5000 }, async t => {
+  const wanted = sceneUrl
   let ready = false
   const source = {
     async daily() { ready = true; return { date: '2026-11-27' } },
-    image(candidate) { if (ready && candidate === id) return { bytes: image } },
-  }
-  const sharp = {
-    available: true,
-    async load(jpegBytes) {
-      assert.equal(jpegBytes, image)
-      return { bytes: compressed, width: 1920, height: 1080, focalPx: 1260.5, nearDepth: 1.5 }
+    image(candidate, _market, resolution) {
+      if (ready && candidate === id && resolution === '4k') return { bytes: Buffer.from(image) }
     },
   }
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  t.after(() => finish.resolve())
+  let runs = 0
+  const sharp = await sharpFixture(t, async (_python, [, , , output], { signal }) => {
+    runs++
+    started.resolve()
+    await finish.promise
+    signal.throwIfAborted()
+    await writeFile(output, sceneFile)
+  })
   const resources = createResources({ source, sharp, depth: { available: true }, admit: () => ({ rejection: 401 }) })
   assert.equal((await resources.scene(request(wanted))).status, 401)
   assert.equal((await resources.scene(request(wanted), { ...owner(), principal: { kind: 'guest' } })).status, 403)
@@ -128,6 +168,24 @@ test('SHARP exposes gzip model data and camera metadata for the current owner wa
   for (const query of [`${wanted}&x=1`, `${wanted}&id=${id}`, `${SCENE_PATH}?id=bad`]) {
     assert.equal((await resources.scene(request(query), owner())).status, 400)
   }
+  const pendingHead = await resources.scene(request(wanted, { method: 'HEAD' }), owner())
+  assert.equal(pendingHead.status, 202)
+  assert.equal(pendingHead.body, null)
+  await started.promise
+
+  const client = new AbortController()
+  const cancelled = resources.scene(request(wanted, { signal: client.signal }), owner())
+  client.abort()
+  assert.equal((await cancelled).status, 408)
+
+  const pendingGet = await resources.scene(request(wanted), owner())
+  await assertGenerating(pendingGet)
+  assert.deepEqual([...pendingHead.headers], [...pendingGet.headers])
+
+  finish.resolve()
+  await sharp.load(image)
+  const head = await resources.scene(request(wanted, { method: 'HEAD' }), owner())
+  assert.equal(head.status, 200)
   const result = await resources.scene(request(wanted), owner())
   assert.equal(result.status, 200)
   assert.equal(result.headers.get('content-type'), 'application/octet-stream')
@@ -138,11 +196,53 @@ test('SHARP exposes gzip model data and camera metadata for the current owner wa
   assert.equal(result.headers.get('x-bdt-scene-focal-px'), '1260.5')
   assert.equal(result.headers.get('x-bdt-scene-near-depth'), '1.5')
   assert.deepEqual(gunzipSync(Buffer.from(await result.arrayBuffer())), splat)
-  const head = await resources.scene(request(wanted, { method: 'HEAD' }), owner())
   assert.deepEqual([...head.headers], [...result.headers])
   assert.equal(await head.text(), '')
+  assert.equal(runs, 1)
   const unconfigured = createResources({ source })
   assert.equal((await unconfigured.scene(request(wanted), owner())).status, 501)
+})
+
+test('SHARP polls can observe a background failure and restart after the cooldown', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 0 })
+  const warn = t.mock.method(console, 'warn', () => {})
+  const fail = Promise.withResolvers()
+  t.after(() => fail.resolve())
+  let runs = 0
+  const sharp = await sharpFixture(t, async (_python, [, , , output]) => {
+    if (++runs === 1) {
+      await fail.promise
+      throw new Error('private mock runtime details')
+    }
+    await writeFile(output, sceneFile)
+  })
+  const { scene } = createResources({ source: { image: () => ({ bytes: image }) }, sharp })
+  const poll = () => scene(request(sceneUrl), owner())
+
+  await assertGenerating(await poll())
+  const failed = assert.rejects(sharp.load(image), /private mock runtime details/)
+  fail.resolve()
+  await failed
+
+  t.mock.timers.tick(5000)
+  const unavailable = await poll()
+  assert.equal(unavailable.status, 503)
+  assert.equal(unavailable.headers.get('retry-after'), '5')
+  assert.deepEqual(await unavailable.json(), { error: 'SHARP scene unavailable; please retry later' })
+  const head = await scene(request(sceneUrl, { method: 'HEAD' }), owner())
+  assert.equal(head.status, 503)
+  assert.deepEqual([...head.headers], [...unavailable.headers])
+  assert.equal(head.body, null)
+  assert.equal(runs, 1)
+  assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
+    ['[dsh-bing-wallpaper] SHARP scene generation failed. %s', 'private mock runtime details'],
+  ])
+
+  t.mock.timers.tick(5000)
+  await assertGenerating(await poll())
+  await sharp.load(image)
+  assert.equal((await poll()).status, 200)
+  assert.equal(runs, 2)
 })
 
 for (const { name, path, resource, load } of [
