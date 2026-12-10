@@ -1,5 +1,6 @@
-// Bundled by scripts/build.mjs. No runtime imports except the shared React instance.
+// Bundled by scripts/build.mjs. React comes from the host module loader.
 import { DEFAULT_SETTINGS_PATH } from '../shared/default-settings.js';
+import { SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '../shared/renderer-assets.js';
 import { PREFERENCES_KEY, BOOT_CACHE_KEY, BOOT_STYLE_ID, makeBootCache } from '../shared/boot-theme.js';
 import { SHELL_WALLPAPER_CSS } from '../shared/shell-wallpaper.js';
 import { MARKETPLACE_THEME_CSS, SYSTEM_TWEAKS_CSS, pluginPageCSS } from './compatibility.js';
@@ -8,7 +9,6 @@ import { sidebarBackgroundCSS, sidebarColors, mountSidebarBackground, SIDEBAR_SU
 import { createWeatherController, customEndpoint, WEATHER_PROVIDERS } from './weather/weather.js';
 import { createWeatherPane, PRECIPITATION_CANVAS, WEATHER_EFFECTS, WEATHER_LAYOUT_CSS, weatherLooks } from './weather/weather-effects.js';
 import { weatherBackdrop } from './weather/weather-backdrop.js';
-import { createWeatherEngine } from './weather/precipitation.js';
 import { FACING_BEARINGS } from './weather/window-light.js';
 import { alignWallpaper } from './wallpaper/wallpaper-alignment.js';
 import { decodeWallpaperImage, isParallaxModeAvailable, listenForReducedMotion, mountParallaxWallpaper, parallaxDataUrl, PARALLAX_MODES } from './wallpaper/wallpaper-parallax.js';
@@ -17,11 +17,10 @@ import { createDepthParallaxRenderer } from './wallpaper/parallax-depth-renderer
 import { renderPaletteMiniature, PALETTE_PREVIEW_CSS } from './theme/palette-preview.js';
 
 const weatherChoices = ['off', 'location', ...WEATHER_EFFECTS];
-const SHARP_RENDERER_URL = '/bing-daily-theme/assets/sharp-renderer.js';
 const SHARP_DOCS_URL = 'https://github.com/nzlov/dsh-bing-wallpaper/blob/main/docs/sharp-install';
 
 async function loadSharpParallaxRenderer(options) {
-  const { createSharpParallaxRenderer } = await import(SHARP_RENDERER_URL);
+  const { createSharpParallaxRenderer } = await import(SHARP_ASSET_PATH);
   options.signal.throwIfAborted();
   return createSharpParallaxRenderer(options);
 }
@@ -344,6 +343,15 @@ ${PALETTE_PREVIEW_CSS}
         const nightStart = s.settings.mode === 'schedule' ? s.settings.night : null;
         const { windKmh, windDegrees } = (mode === 'location' && s.observation) || {};
         const look = weatherLooks[condition];
+        const [weatherRenderer, setWeatherRenderer] = React.useState(() => null);
+        React.useEffect(() => {
+          if (!look || weatherRenderer) return;
+          let cancelled = false;
+          void import(WEATHER_ASSET_PATH).then(renderer => {
+            if (!cancelled) setWeatherRenderer(renderer);
+          }).catch(() => { /* Keep showing the static wallpaper if the module fails to load. */ });
+          return () => { cancelled = true; };
+        }, [look, weatherRenderer]);
         const active = Boolean(look);
         const colors = React.useMemo(() => core.makeTokens(s.settings.dynamic ? s.accent : [112, 112, 112], s.settings.strength, s.settings.dynamic ? s.settings.paletteMode : 'monochrome', s.settings.dynamic ? s.settings.textColorMode : 'theme', s.settings.dynamic ? { pureBlackDark: s.settings.pureBlackDark, systemTweaks: s.settings.systemTweaks } : {}),
           [s.accent, s.settings.strength, s.settings.dynamic, s.settings.paletteMode, s.settings.textColorMode, s.settings.pureBlackDark, s.settings.systemTweaks]);
@@ -373,12 +381,12 @@ ${PALETTE_PREVIEW_CSS}
           parallaxRef.current?.update({ imageWidth: s.imageWidth, imageHeight: s.imageHeight, settings: s.settings });
         }, [s.imageWidth, s.imageHeight, s.settings]);
         React.useLayoutEffect(() => {
-          if (!active) return;
+          if (!active || !weatherRenderer) return;
           const layer = createWeatherPane(document);
           layer.setAttribute('data-bdt-weather', '');
           layer.setAttribute('aria-hidden', 'true');
           document.body.prepend(layer);
-          const scene = createWeatherEngine(document, layer.querySelector(PRECIPITATION_CANVAS), look, condition, s.photo, facing);
+          const scene = weatherRenderer.createWeatherEngine(document, layer.querySelector(PRECIPITATION_CANVAS), look, condition, s.photo, facing);
           engine.current = scene;
           const updateLight = () => scene?.updateLight(new Date());
           updateWindowLight = updateLight;
@@ -388,23 +396,23 @@ ${PALETTE_PREVIEW_CSS}
             engine.current = null;
             layer.remove();
           };
-        }, [active]);
+        }, [active, weatherRenderer]);
         React.useLayoutEffect(() => {
           engine.current?.updateLight(new Date(), s.scheme, dayStart, nightStart);
-        }, [active, s.scheme, dayStart, nightStart]);
+        }, [active, weatherRenderer, s.scheme, dayStart, nightStart]);
         React.useLayoutEffect(() => {
           engine.current?.setBackdrop(backdrop);
-        }, [backdrop]);
+        }, [weatherRenderer, backdrop]);
         React.useLayoutEffect(() => {
           engine.current?.setEffect(look, condition, s.photo);
-        }, [condition, look, s.photo]);
+        }, [weatherRenderer, condition, look, s.photo]);
         React.useLayoutEffect(() => {
           engine.current?.setWeather(windKmh, windDegrees, facing);
-        }, [look, s.photo, windKmh, windDegrees, facing]);
+        }, [weatherRenderer, look, s.photo, windKmh, windDegrees, facing]);
         React.useLayoutEffect(() => {
           refreshCrop.current?.();
           parallaxRef.current?.syncSidebars();
-        }, [s.settings.leftSidebar.background, s.settings.rightSidebar.background]);
+        }, [weatherRenderer, s.settings.leftSidebar.background, s.settings.rightSidebar.background]);
         React.useLayoutEffect(() => {
           if (!s.settings.enabled || !s.url) return;
           const stopAlignment = alignWallpaper({

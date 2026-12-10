@@ -3,7 +3,7 @@ import test from 'node:test'
 import { deflateSync, gunzipSync, gzipSync } from 'node:zlib'
 import jpeg from 'jpeg-js'
 import { createBingSource, DAILY_PATH, SCENE_PATH } from '../src/server/bing-source.js'
-import { createResources, SHARP_ASSET_PATH } from '../src/server/index.js'
+import { createResources, SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '../src/server/index.js'
 import { createImageAnalyzer } from '../src/server/image-analysis.js'
 
 const id = 'OHR.Palette_ZH-CN_1920x1080.jpg'
@@ -145,28 +145,33 @@ test('SHARP exposes gzip model data and camera metadata for the current owner wa
   assert.equal((await unconfigured.scene(request(wanted), owner())).status, 501)
 })
 
-test('optional SHARP script is owner-only and loaded once without a wallpaper request', async () => {
-  let reads = 0
-  const code = Buffer.from('export const fixture = true;')
-  const resources = createResources({
-    admit: () => ({ rejection: 401 }),
-    async loadSharpAsset() { reads++; return code },
+for (const { name, path, resource, load } of [
+  { name: 'SHARP', path: SHARP_ASSET_PATH, resource: 'sharpAsset', load: 'loadSharpAsset' },
+  { name: 'weather', path: WEATHER_ASSET_PATH, resource: 'weatherAsset', load: 'loadWeatherAsset' },
+]) {
+  test(`optional ${name} script is owner-only and loaded once without a wallpaper request`, async () => {
+    let reads = 0
+    const code = Buffer.from('export const fixture = true;')
+    const serve = createResources({
+      admit: () => ({ rejection: 401 }),
+      async [load]() { reads++; return code },
+    })[resource]
+    assert.equal((await serve(request(path))).status, 401)
+    assert.equal((await serve(request(`${path}?q=1`), owner())).status, 400)
+    assert.equal(reads, 0)
+    const [get, head] = await Promise.all([
+      serve(request(path), owner()),
+      serve(request(path, { method: 'HEAD' }), owner()),
+    ])
+    assert.equal(reads, 1)
+    assert.equal(get.status, 200)
+    assert.equal(get.headers.get('content-type'), 'text/javascript; charset=utf-8')
+    assert.equal(get.headers.get('cache-control'), 'private, max-age=0')
+    assert.deepEqual(Buffer.from(await get.arrayBuffer()), code)
+    assert.equal(head.headers.get('content-length'), String(code.length))
+    assert.equal(await head.text(), '')
   })
-  assert.equal((await resources.sharpAsset(request(SHARP_ASSET_PATH))).status, 401)
-  assert.equal((await resources.sharpAsset(request(`${SHARP_ASSET_PATH}?q=1`), owner())).status, 400)
-  assert.equal(reads, 0)
-  const [get, head] = await Promise.all([
-    resources.sharpAsset(request(SHARP_ASSET_PATH), owner()),
-    resources.sharpAsset(request(SHARP_ASSET_PATH, { method: 'HEAD' }), owner()),
-  ])
-  assert.equal(reads, 1)
-  assert.equal(get.status, 200)
-  assert.equal(get.headers.get('content-type'), 'text/javascript; charset=utf-8')
-  assert.equal(get.headers.get('cache-control'), 'private, max-age=0')
-  assert.deepEqual(Buffer.from(await get.arrayBuffer()), code)
-  assert.equal(head.headers.get('content-length'), String(code.length))
-  assert.equal(await head.text(), '')
-})
+}
 
 function makeSolidPng(width, height, [r, g, b, a = 255]) {
   const chunk = (type, data) => {

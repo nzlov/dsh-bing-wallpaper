@@ -6,6 +6,7 @@ import { bootThemeInjection } from '../shared/boot-theme.js'
 import { createDepthService } from './depth-service.js'
 import { createImageAnalyzer } from './image-analysis.js'
 import { createSharpSceneService } from './sharp-scene.js'
+import { SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '../shared/renderer-assets.js'
 
 // The carrier does not authenticate named routes. Connection is a real dependency.
 export const inject = ['webServer', 'connection']
@@ -37,8 +38,11 @@ function binaryResponse(request, bytes, type, maxAge, extraHeaders = {}) {
   })
 }
 
-export const SHARP_ASSET_PATH = '/bing-daily-theme/assets/sharp-renderer.js'
-const RESOURCE_PATHS = { daily: DAILY_PATH, image: IMAGE_PATH, palette: PALETTE_PATH, depth: DEPTH_PATH, scene: SCENE_PATH, sharpAsset: SHARP_ASSET_PATH }
+export { SHARP_ASSET_PATH, WEATHER_ASSET_PATH }
+const RESOURCE_PATHS = {
+  daily: DAILY_PATH, image: IMAGE_PATH, palette: PALETTE_PATH, depth: DEPTH_PATH, scene: SCENE_PATH,
+  sharpAsset: SHARP_ASSET_PATH, weatherAsset: WEATHER_ASSET_PATH,
+}
 const SOURCE_QUERY = ['market', 'resolution']
 const IMAGE_QUERY = [...SOURCE_QUERY, 'id']
 
@@ -58,8 +62,15 @@ function waitFor(promise, signal) {
   })
 }
 
-export function createResources({ source, admit, depth, sharp, loadSharpAsset = () => readFile(new URL('../../dist/sharp-renderer.js', import.meta.url)) }) {
-  let sharpAsset
+export function createResources({
+  source, admit, depth, sharp,
+  loadSharpAsset = () => readFile(new URL('../../dist/sharp-renderer.js', import.meta.url)),
+  loadWeatherAsset = () => readFile(new URL('../../dist/weather-renderer.js', import.meta.url)),
+}) {
+  const renderers = {
+    sharpAsset: { name: 'SHARP', load: loadSharpAsset },
+    weatherAsset: { name: 'Weather', load: loadWeatherAsset },
+  }
   async function serve(request, peer, kind) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return response(request, 405, { error: 'Method not allowed' }, { allow: 'GET, HEAD' })
@@ -79,15 +90,16 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
     const url = new URL(request.url)
     if (url.pathname !== RESOURCE_PATHS[kind]) return response(request, 404, { error: 'Not found' })
     if (url.search.length > 1024) return response(request, 400, { error: 'Invalid query' })
-    if (kind === 'sharpAsset') {
+    const renderer = renderers[kind]
+    if (renderer) {
       if (url.search) return response(request, 400, { error: 'Invalid query' })
       try {
-        sharpAsset ??= loadSharpAsset().catch(error => { sharpAsset = undefined; throw error })
-        const bytes = await waitFor(sharpAsset, request.signal)
+        renderer.pending ??= renderer.load().catch(error => { renderer.pending = undefined; throw error })
+        const bytes = await waitFor(renderer.pending, request.signal)
         return binaryResponse(request, bytes, 'text/javascript; charset=utf-8', 0)
       } catch {
         if (request.signal.aborted) return response(request, 408, { error: 'Request cancelled' })
-        return response(request, 503, { error: 'SHARP renderer unavailable' })
+        return response(request, 503, { error: `${renderer.name} renderer unavailable` })
       }
     }
     const allowedKeys = kind === 'daily' ? [...SOURCE_QUERY, 'deferPalette', 'force'] : kind === 'scene' ? [...IMAGE_QUERY, 'v'] : IMAGE_QUERY
@@ -163,6 +175,7 @@ export function createResources({ source, admit, depth, sharp, loadSharpAsset = 
     depth: (request, peer) => serve(request, peer, 'depth'),
     scene: (request, peer) => serve(request, peer, 'scene'),
     sharpAsset: (request, peer) => serve(request, peer, 'sharpAsset'),
+    weatherAsset: (request, peer) => serve(request, peer, 'weatherAsset'),
   }
 }
 

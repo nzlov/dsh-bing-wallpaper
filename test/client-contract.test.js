@@ -354,6 +354,12 @@ test('prebuilt artifact ships ten modes without removed help copy', async () => 
   assert.ok(manifest.files.includes('dist/sharp-renderer.js'));
   assert.ok(client.includes('/bing-daily-theme/assets/sharp-renderer.js'));
   assert.match(await read('dist/sharp-renderer.js'), /as createSharpParallaxRenderer/);
+  assert.ok(manifest.files.includes('dist/weather-renderer.js'));
+  assert.ok(client.includes('/bing-daily-theme/assets/weather-renderer.js'));
+  assert.doesNotMatch(client, /THREE\.WebGLRenderer/);
+  const weatherRenderer = await read('dist/weather-renderer.js');
+  assert.match(weatherRenderer, /as createWeatherEngine/);
+  assert.match(weatherRenderer, /THREE\.WebGLRenderer/);
   for (const path of ['third-party/NOTICES.md','third-party/material-color-utilities-LICENSE.txt', 'third-party/noctalia-LICENSE.txt', 'third-party/spark-LICENSE.txt']) assert.ok((await stat(new URL(`../${path}`, import.meta.url))).isFile());
   assert.match(await read('third-party/material-color-utilities-LICENSE.txt'), /Apache License/);
   assert.match(await read('third-party/noctalia-LICENSE.txt'), /Copyright \(c\) 2026 noctalia-dev/);

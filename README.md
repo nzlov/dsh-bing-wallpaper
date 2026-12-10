@@ -55,7 +55,7 @@ The browser loads the depth map or SHARP scene for the current wallpaper and ren
 
 ## Weather effects
 
-In **Settings → Bing daily wallpaper**, open **Weather selection**. Choose **Off**, **Follow location**, or a scene such as **Cloudy** or **Heavy rain**. Selecting a scene applies it immediately. Follow location lets you enter a city or coordinates, or use your current location. Select a provider and click **Apply and check weather** to see the resolved location and condition.
+In **Settings → Bing daily wallpaper**, open **Weather selection**. Choose **Off**, **Follow location**, or a scene such as **Cloudy** or **Heavy rain**. The browser loads the weather renderer the first time a scene is needed and displays the wallpaper while it loads. Follow location lets you enter a city or coordinates, or use your current location. Select a provider and click **Apply and check weather** to see the resolved location and condition.
 
 Weather appears across the main wallpaper and wallpaper-backed sidebars. Raindrops splash and slide down the glass, and snowflakes settle and melt. Reduced motion keeps the scene still.
 

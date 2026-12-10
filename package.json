@@ -27,6 +27,7 @@
     "src/shared",
     "dist/client.js",
     "dist/sharp-renderer.js",
+    "dist/weather-renderer.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
