@@ -1,4 +1,5 @@
-import { readFile, mkdir, copyFile } from 'node:fs/promises';
+import { readFile, mkdir, copyFile, readdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 const root = new URL('../', import.meta.url);
@@ -49,6 +50,29 @@ for (const [entry, file] of [
   });
   reportBundle(result, file);
 }
+const serverDirectories = ['server', 'shared'];
+const serverEntries = (await Promise.all(serverDirectories.map(async directory => {
+  const files = await readdir(new URL(`src/${directory}/`, root), { recursive: true });
+  return files.filter(file => file.endsWith('.js')).map(file => join('src', directory, file));
+}))).flat();
+
+await Promise.all(serverDirectories.map(directory =>
+  rm(new URL(`dist/${directory}/`, root), { recursive: true, force: true })));
+await build({
+  absWorkingDir: fileURLToPath(root),
+  entryPoints: serverEntries,
+  outbase: 'src',
+  outdir: 'dist',
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  charset: 'utf8',
+  minifyWhitespace: true,
+  minifySyntax: true,
+  keepNames: true,
+});
+await copyFile(new URL('src/server/render-sharp.py', root), new URL('dist/server/render-sharp.py', root));
+
 await mkdir(new URL('third-party/', root), { recursive: true });
 await copyFile(new URL('node_modules/@material/material-color-utilities/LICENSE', root), new URL('third-party/material-color-utilities-LICENSE.txt', root));
 await copyFile(new URL('node_modules/three/LICENSE', root), new URL('third-party/three-LICENSE.txt', root));

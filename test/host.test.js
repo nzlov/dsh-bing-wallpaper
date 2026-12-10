@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, NASA_PAGE_URL, PALETTE_PATH, SCENE_PATH, isBingImageId, isNasaImageId, isWallpaperImageId } from '../src/server/bing-source.js'
 import { encodeDepthPayload } from '../src/server/depth-service.js'
-import { apply, createResources, inject, SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '../src/server/index.js'
+import { apply, createResources, inject, SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '@nzlov/dsh-bing-wallpaper'
 
 const ID = 'OHR.LakeBled_ZH-CN1234567890_1920x1080.jpg'
 const OTHER_ID = 'OHR.Forest_ZH-CN9876543210_1920x1080.jpg'

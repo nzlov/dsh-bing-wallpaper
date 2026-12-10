@@ -107,7 +107,7 @@ test('both locales name each filter and adjustment; settings preview keeps the o
   assert.doesNotMatch(source, /bdt-preview-tint|filter: look\?\.filter/);
   assert.doesNotMatch(source, /extractImagePalettes|getImageData/);
   const manifest = JSON.parse(await read('package.json'));
-  assert.ok(manifest.files.includes('src/shared'));
+  assert.ok(manifest.files.includes('dist/shared'));
   const client = (await read('dist/client.js')).replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
   for (const token of ['bdt-preview-image', 'bdt-filter-range', 'Background filter', '背景滤镜', '模糊（Blur）', 'Frosted glass']) assert.ok(client.includes(token), token);
   assert.ok(!client.includes('bdt-preview-tint'));

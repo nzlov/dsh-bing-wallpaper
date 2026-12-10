@@ -3,7 +3,7 @@ import test from 'node:test'
 import { deflateSync, gunzipSync, gzipSync } from 'node:zlib'
 import jpeg from 'jpeg-js'
 import { createBingSource, DAILY_PATH, SCENE_PATH } from '../src/server/bing-source.js'
-import { createResources, SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '../src/server/index.js'
+import { createResources, SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '@nzlov/dsh-bing-wallpaper'
 import { createImageAnalyzer } from '../src/server/image-analysis.js'
 
 const id = 'OHR.Palette_ZH-CN_1920x1080.jpg'

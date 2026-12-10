@@ -349,7 +349,10 @@ test('prebuilt artifact ships ten modes without removed help copy', async () => 
   assert.deepEqual(Object.keys(manifest.dependencies || {}), ['@material/material-color-utilities', 'jpeg-js']);
   assert.deepEqual(Object.keys(manifest.optionalDependencies || {}), []);
   assert.deepEqual(Object.keys(manifest.peerDependencies || {}), []);
-  assert.ok(manifest.files.includes('src/server'));
+  assert.equal(manifest.exports['.'], './dist/server/index.js');
+  assert.ok(manifest.files.includes('dist/server'));
+  assert.ok(manifest.files.includes('dist/shared'));
+  assert.ok((await stat(new URL('../dist/server/render-sharp.py', import.meta.url))).isFile());
   assert.ok(manifest.files.includes('third-party'));
   assert.ok(manifest.files.includes('dist/sharp-renderer.js'));
   assert.ok(client.includes('/bing-daily-theme/assets/sharp-renderer.js'));
