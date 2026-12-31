@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
-import { createBingSource, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, PALETTE_PATH, SCENE_PATH, MARKET, RESOLUTION, isBingMarket, isBingResolution, isWallpaperImageId } from './bing-source.js'
+import { createBingSource, ARCHIVE_PATH, DAILY_PATH, DEPTH_PATH, IMAGE_PATH, PALETTE_PATH, SCENE_PATH, MARKET, RESOLUTION, isBingMarket, isBingResolution, isWallpaperImageId } from './bing-source.js'
+import { isArchiveDate } from '../shared/archive-date.js'
 import { DEFAULT_SETTINGS_PATH } from '../shared/default-settings.js'
 import { createDefaultSettingsHandler } from './default-settings.js'
 import { bootThemeInjection } from '../shared/boot-theme.js'
@@ -40,7 +41,7 @@ function binaryResponse(request, bytes, type, maxAge, extraHeaders = {}) {
 
 export { SHARP_ASSET_PATH, WEATHER_ASSET_PATH }
 const RESOURCE_PATHS = {
-  daily: DAILY_PATH, image: IMAGE_PATH, palette: PALETTE_PATH, depth: DEPTH_PATH, scene: SCENE_PATH,
+  daily: DAILY_PATH, archive: ARCHIVE_PATH, image: IMAGE_PATH, palette: PALETTE_PATH, depth: DEPTH_PATH, scene: SCENE_PATH,
   sharpAsset: SHARP_ASSET_PATH, weatherAsset: WEATHER_ASSET_PATH,
 }
 const SOURCE_QUERY = ['market', 'resolution']
@@ -72,6 +73,10 @@ export function createResources({
     sharpAsset: { name: 'SHARP', load: loadSharpAsset },
     weatherAsset: { name: 'Weather', load: loadWeatherAsset },
   }
+  const parallaxMetadata = () => ({
+    ...(depth?.available ? { parallaxAvailable: true } : {}),
+    ...(depth || sharp ? { parallaxModes: [...(depth?.available ? ['depth'] : []), ...(sharp?.available ? ['sharp'] : [])] } : {}),
+  })
   async function serve(request, peer, kind) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return response(request, 405, { error: 'Method not allowed' }, { allow: 'GET, HEAD' })
@@ -103,7 +108,9 @@ export function createResources({
         return response(request, 503, { error: `${renderer.name} renderer unavailable` })
       }
     }
-    const allowedKeys = kind === 'daily' ? [...SOURCE_QUERY, 'deferPalette', 'force'] : kind === 'scene' ? [...IMAGE_QUERY, 'v'] : IMAGE_QUERY
+    const allowedKeys = kind === 'daily' ? [...SOURCE_QUERY, 'deferPalette', 'force']
+      : kind === 'archive' ? [...SOURCE_QUERY, 'deferPalette', 'date', 'force']
+      : kind === 'scene' ? [...IMAGE_QUERY, 'v'] : IMAGE_QUERY
     if ([...url.searchParams.keys()].some(name => !allowedKeys.includes(name))
       || allowedKeys.some(name => url.searchParams.getAll(name).length > 1)) {
       return response(request, 400, { error: 'Invalid query' })
@@ -118,13 +125,33 @@ export function createResources({
       try {
         const force = url.searchParams.get('force') === '1'
         const metadata = await waitFor(source.daily(market, resolution, { deferPalette: deferPalette === '1', force }), request.signal)
-        return response(request, 200, {
-          ...metadata,
-          ...(depth?.available ? { parallaxAvailable: true } : {}),
-          ...(depth || sharp ? { parallaxModes: [...(depth?.available ? ['depth'] : []), ...(sharp?.available ? ['sharp'] : [])] } : {}),
-        })
+        return response(request, 200, { ...metadata, ...parallaxMetadata() })
       } catch {
         if (request.signal.aborted) return response(request, 408, { error: 'Request cancelled' })
+        return response(request, 502, { error: 'Bing wallpaper unavailable; please retry later' }, { 'retry-after': '60' })
+      }
+    }
+    if (kind === 'archive') {
+      if (!['zh-CN', 'en-US'].includes(market)) return response(request, 400, { error: 'Bing archive is unavailable for this source' })
+      const deferPalette = url.searchParams.get('deferPalette')
+      if (deferPalette !== null && deferPalette !== '1') return response(request, 400, { error: 'Invalid palette mode' })
+      const forceParam = url.searchParams.get('force')
+      if (forceParam !== null && forceParam !== '1') return response(request, 400, { error: 'Invalid refresh mode' })
+      const hasDate = url.searchParams.has('date')
+      const date = url.searchParams.get('date')
+      if (hasDate && !isArchiveDate(date)) return response(request, 400, { error: 'Invalid archive date' })
+      try {
+        const payload = await waitFor(
+          source.archive(market, resolution, { ...(hasDate ? { date } : {}), deferPalette: deferPalette === '1', force: forceParam === '1' }),
+          request.signal,
+        )
+        // The index is pure metadata; a single day also advertises renderer extras like /daily.
+        return response(request, 200, hasDate ? { ...payload, ...parallaxMetadata() } : payload)
+      } catch (error) {
+        if (request.signal.aborted) return response(request, 408, { error: 'Request cancelled' })
+        if (error?.code === 'ARCHIVE_DATE_UNAVAILABLE') {
+          return response(request, 404, { error: 'Bing wallpaper is not available for that date' })
+        }
         return response(request, 502, { error: 'Bing wallpaper unavailable; please retry later' }, { 'retry-after': '60' })
       }
     }
@@ -173,6 +200,7 @@ export function createResources({
   }
   return {
     daily: (request, peer) => serve(request, peer, 'daily'),
+    archive: (request, peer) => serve(request, peer, 'archive'),
     image: (request, peer) => serve(request, peer, 'image'),
     palette: (request, peer) => serve(request, peer, 'palette'),
     depth: (request, peer) => serve(request, peer, 'depth'),

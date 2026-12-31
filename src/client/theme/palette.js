@@ -4,6 +4,7 @@ import {
 } from '@material/material-color-utilities';
 import { makeCustomSchemes } from './custom-palette.js';
 import { wallpaperFilters } from '../../shared/wallpaper-filter.js';
+import { isArchiveDate } from '../../shared/archive-date.js';
 import { normalizeWeather } from '../weather/weather.js';
 import { normalizeSidebar } from '../wallpaper/sidebar-background.js';
 import { DEFAULT_STRENGTH, normalizeStrength, backgroundAlpha } from '../wallpaper/wallpaper-visibility.js';
@@ -25,17 +26,20 @@ const sidebarDefaults = () => {
 export const DEFAULTS = Object.freeze({
   enabled: true, dynamic: true, market: 'zh-CN', resolution: '1080p', paletteMode: 'content', textColorMode: 'theme',
   pureBlackDark: false, systemTweaks: false, mode: 'schedule', day: '07:00', night: '19:00', strength: DEFAULT_STRENGTH,
+  pinnedDate: '',
   weather: Object.freeze(normalizeWeather()),
   filterMode, filterAmounts: Object.freeze(filterAmounts), ...parallaxDefaults, leftSidebar: sidebarDefaults(), rightSidebar: sidebarDefaults(),
 });
 export function normalizeSettings(input = {}) {
   if (!input || typeof input !== 'object') input = {};
   const time = value => typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+  const market = MARKETS.includes(input.market) ? input.market : DEFAULTS.market;
   return {
     enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
     dynamic: typeof input.dynamic === 'boolean' ? input.dynamic : true,
-    market: MARKETS.includes(input.market) ? input.market : DEFAULTS.market,
+    market,
     resolution: RESOLUTIONS.includes(input.resolution) ? input.resolution : DEFAULTS.resolution,
+    pinnedDate: market === 'nasa' || !isArchiveDate(input.pinnedDate) ? '' : input.pinnedDate,
     paletteMode: PALETTE_MODES.includes(input.paletteMode) ? input.paletteMode : DEFAULTS.paletteMode,
     textColorMode: TEXT_COLOR_MODES.includes(input.textColorMode) ? input.textColorMode : DEFAULTS.textColorMode,
     pureBlackDark: typeof input.pureBlackDark === 'boolean' ? input.pureBlackDark : DEFAULTS.pureBlackDark,

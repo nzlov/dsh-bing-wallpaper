@@ -137,6 +137,11 @@
   "firstFetchFailed": "暂时无法获取壁纸，请检查网络后重试。",
   "fetchFailed": "更新失败，已保留上一张壁纸；请检查网络后重试。",
   "stale": "壁纸来源暂时不可用，正在显示上次成功获取的壁纸。",
+  "historyPrev": "查看前一天的壁纸",
+  "historyNext": "查看后一天的壁纸",
+  "historyLoading": "正在加载历史壁纸…",
+  "historyFetchFailed": "无法加载这天的壁纸，请检查网络后重试。",
+  "historyExpired": "Bing 归档中已没有这一天的壁纸，已恢复最新壁纸。",
   "sameTime": "日间和夜间的开始时间不能相同。",
   "storageFailed": "无法在此浏览器保存这些控制项。"
 }

@@ -1,5 +1,6 @@
 // Bundled by scripts/build.mjs. React comes from the host module loader.
 import { DEFAULT_SETTINGS_PATH } from '../shared/default-settings.js';
+import { isArchiveDate } from '../shared/archive-date.js';
 import { SHARP_ASSET_PATH, WEATHER_ASSET_PATH } from '../shared/renderer-assets.js';
 import { PREFERENCES_KEY, BOOT_CACHE_KEY, BOOT_STYLE_ID, makeBootCache } from '../shared/boot-theme.js';
 import { SHELL_WALLPAPER_CSS } from '../shared/shell-wallpaper.js';
@@ -64,7 +65,8 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
       let settings = core.normalizeSettings(cached);
       let followsDefault = !cached || cached.followsDefault === true;
       let revision = 0;
-      let state = { settings, followsDefault, defaultBusy: false, defaultNotice: '', busy: false, issue: '', meta: null, url: '', accent: null, scheme: ctx.theme.getTheme().active.colorScheme, storageIssue: false };
+      let state = { settings, followsDefault, defaultBusy: false, defaultNotice: '', busy: false, issue: '', meta: null, url: '', accent: null, scheme: ctx.theme.getTheme().active.colorScheme, storageIssue: false,
+        historyIndex: null, historyBusy: false, historyIssue: '' };
       const listeners = new Set();
       const publish = patch => { state = { ...state, ...patch }; listeners.forEach(fn => fn()); };
       const weather = createWeatherController(publish);
@@ -72,6 +74,7 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
       const useState = () => React.useSyncExternalStore(subscribe, () => state);
       let startupWallpaper, mountedParallax;
       let alive = true, tokenDisposer, controller, pendingRefresh, paletteRequest, parallaxPrefetch;
+      let historyIndexRequest, historyRequestId = 0;
       const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
       const appearance = createAppearanceController(ctx.theme, () => {
         settings = { ...settings, mode: 'follow' }; save(); publish({ settings, followsDefault, defaultNotice: '' });
@@ -185,18 +188,22 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
           return;
         }
         const wasEnabled = settings.enabled, sourceChanged = next.market !== settings.market || next.resolution !== settings.resolution;
-        if (sourceChanged) {
+        const pinnedChanged = next.pinnedDate !== settings.pinnedDate;
+        if (sourceChanged || pinnedChanged) {
           // Invalidate even a request still decoding: a slow old source must not
           // overwrite a newer choice. Keep its displayed photo until success.
           generation++; controller?.abort(); discardPalette(); lastCheck = 0; lastDay = '';
           discardParallaxPrefetch();
-          publish({ busy: false });
+          stopHistoryRequest();
+          publish({ busy: false, historyBusy: false, historyIssue: '', ...(sourceChanged ? { historyIndex: null } : {}) });
         }
         if (next.mode !== settings.mode || !next.enabled) restoreTheme();
         settings = next; if (persist) save(); publish({ settings, followsDefault, defaultNotice: '', issue: '' }); syncTokens(); syncMode();
         if (weatherChanged) void weather.sync(settings);
-        if (!settings.enabled) { generation++; controller?.abort(); discardPalette(); discardParallaxPrefetch(); publish({ busy: false }); }
-        else if (!wasEnabled || sourceChanged) void refresh();
+        if (!settings.enabled) {
+          generation++; controller?.abort(); discardPalette(); discardParallaxPrefetch(); stopHistoryRequest();
+          publish({ busy: false, historyBusy: false, historyIssue: '' });
+        } else if (!wasEnabled || sourceChanged || pinnedChanged) void refresh();
       }
       function discardPalette() {
         paletteRequest?.controller.abort();
@@ -231,10 +238,10 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
       function refresh({ force = false } = {}) {
         if (!alive || !settings.enabled) return;
         if (pendingRefresh?.generation === generation) return pendingRefresh.task;
-        const current = generation, market = settings.market, resolution = settings.resolution;
+        const current = generation, market = settings.market, resolution = settings.resolution, pinnedDate = settings.pinnedDate;
         const requestController = new AbortController(); controller = requestController;
         const signal = requestController.signal, timeout = setTimeout(() => requestController.abort(), 30000);
-        const task = Promise.resolve().then(() => loadWallpaper({ current, market, resolution, signal, force })).finally(() => {
+        const task = Promise.resolve().then(() => loadWallpaper({ current, market, resolution, pinnedDate, signal, force })).finally(() => {
           clearTimeout(timeout);
           if (pendingRefresh?.task !== task) return;
           pendingRefresh = undefined;
@@ -243,21 +250,38 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
         });
         pendingRefresh = { generation: current, task };
         lastCheck = Date.now();
-        publish({ busy: true, issue: '' });
+        publish({ busy: true, issue: '', historyIssue: '' });
         return task;
       }
-      async function loadWallpaper({ current, market, resolution, signal, force }) {
+      function validWallpaperMeta(meta, market, resolution, pinnedDate) {
+        if (!meta || typeof meta !== 'object' || meta.market !== market || (meta.resolution || '1080p') !== resolution) return false;
+        if (typeof meta.imageUrl !== 'string' || meta.imageUrl.length > 300) return false;
+        const marketPrefix = market === 'zh-CN' ? '' : `market=${market}&`;
+        const resPrefix = resolution === '1080p' ? '' : `resolution=${resolution}&`;
+        const idPattern = market === 'nasa' ? 'NASA\\.[a-f0-9]{16}\\.(?:jpg|jpeg|png|webp)' : 'OHR\\.[A-Za-z0-9][A-Za-z0-9_-]*_1920x1080\\.jpg';
+        const expectedImage = new RegExp(`^\\/bing-daily-theme\\/api\\/image\\?${marketPrefix}${resPrefix}id=${idPattern}$`);
+        if (!expectedImage.test(meta.imageUrl)) return false;
+        return !pinnedDate || meta.date === pinnedDate;
+      }
+      async function loadWallpaper({ current, market, resolution, pinnedDate, signal, force, expired = false }) {
         let preparedParallax;
         try {
           signal.throwIfAborted();
-          const response = await fetch(`/bing-daily-theme/api/daily?market=${market}${resolution === '1080p' ? '' : `&resolution=${resolution}`}&deferPalette=1${force ? '&force=1' : ''}`, { signal, credentials: 'same-origin', cache: 'no-store' });
+          const params = `market=${market}${resolution === '1080p' ? '' : `&resolution=${resolution}`}`;
+          const response = await fetch(pinnedDate
+            ? `/bing-daily-theme/api/archive?${params}&date=${pinnedDate}&deferPalette=1`
+            : `/bing-daily-theme/api/daily?${params}&deferPalette=1${force ? '&force=1' : ''}`, { signal, credentials: 'same-origin', cache: 'no-store' });
+          if (response.status === 404 && pinnedDate) {
+            // Bing's rolling archive dropped the pinned day: forget it and fall back to the latest picture.
+            if (!alive || current !== generation) return;
+            settings = core.normalizeSettings({ ...settings, pinnedDate: '' });
+            save();
+            publish({ settings, followsDefault, defaultNotice: '', issue: 'historyExpired' });
+            return loadWallpaper({ current, market, resolution, pinnedDate: '', signal, force, expired: true });
+          }
           if (!response.ok) throw new Error(`Metadata HTTP ${response.status}`);
           const meta = await response.json();
-          const marketPrefix = market === 'zh-CN' ? '' : `market=${market}&`;
-          const resPrefix = resolution === '1080p' ? '' : `resolution=${resolution}&`;
-          const idPattern = market === 'nasa' ? 'NASA\\.[a-f0-9]{16}\\.(?:jpg|jpeg|png|webp)' : 'OHR\\.[A-Za-z0-9][A-Za-z0-9_-]*_1920x1080\\.jpg';
-          const expectedImage = new RegExp(`^\\/bing-daily-theme\\/api\\/image\\?${marketPrefix}${resPrefix}id=${idPattern}$`);
-          if (meta.market !== market || (meta.resolution || '1080p') !== resolution || typeof meta.imageUrl !== 'string' || meta.imageUrl.length > 300 || !expectedImage.test(meta.imageUrl)) throw new Error('Invalid wallpaper source or URL');
+          if (!validWallpaperMeta(meta, market, resolution, pinnedDate)) throw new Error('Invalid wallpaper source or URL');
           if (!alive || current !== generation) return;
           const url = meta.imageUrl;
           const samePhoto = url === state.url;
@@ -267,7 +291,7 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
           const photo = await photoPending;
           if (!alive || current !== generation) return;
           publish({
-            meta, url, photo, issue: meta.stale ? 'stale' : '',
+            meta, url, photo, issue: expired ? 'historyExpired' : meta.stale ? 'stale' : '',
             imageWidth: meta.imageWidth || photo.naturalWidth,
             imageHeight: meta.imageHeight || photo.naturalHeight,
           });
@@ -283,10 +307,95 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
           if (alive && current === generation) publish({ issue: state.url ? (state.meta?.market !== market || (state.meta?.resolution || '1080p') !== resolution) ? 'sourceFailed' : 'fetchFailed' : 'firstFetchFailed' });
         }
       }
+      // The arrows switch Bing's archived day straight away: the chosen day becomes the current wallpaper.
+      const HISTORY_INDEX_TTL = 5 * 60 * 1000;
+      function historyKey() { return `${settings.market}:${settings.resolution}`; }
+      function historyAnchor() { return settings.pinnedDate || state.meta?.date || ''; }
+      function stopHistoryRequest() {
+        historyRequestId++;
+        const entry = historyIndexRequest;
+        historyIndexRequest = undefined;
+        entry?.controller.abort();
+      }
+      async function loadHistoryIndex({ force = false } = {}) {
+        if (!alive || !settings.enabled || settings.market === 'nasa') return;
+        const market = settings.market, resolution = settings.resolution, key = `${market}:${resolution}`, day = core.localDate();
+        const cached = state.historyIndex;
+        if (!force && cached && cached.key === key && cached.day === day && Date.now() - cached.fetchedAt < HISTORY_INDEX_TTL) return;
+        if (historyIndexRequest?.key === key && historyIndexRequest.day === day) return historyIndexRequest.task;
+        const controller = new AbortController();
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+        const entry = { key, day, controller };
+        historyIndexRequest = entry;
+        entry.task = (async () => {
+          const response = await fetch(`/bing-daily-theme/api/archive?market=${market}${resolution === '1080p' ? '' : `&resolution=${resolution}`}${force ? '&force=1' : ''}`, { credentials: 'same-origin', cache: 'no-store', signal });
+          if (!response.ok) return;
+          const payload = await response.json();
+          if (!alive || historyIndexRequest !== entry || signal.aborted) return;
+          if (payload?.market !== market || (payload.resolution || '1080p') !== resolution || !Array.isArray(payload.days)) return;
+          const days = [...new Set(payload.days.filter(item => item && typeof item === 'object' && isArchiveDate(item.date)).map(item => item.date))].sort().reverse().slice(0, 8);
+          if (!days.length) return;
+          publish({ historyIndex: { key, day, fetchedAt: Date.now(), days } });
+        })().catch(() => { /* Browsing reports its own failure; a quiet index refresh is optional. */ })
+          .finally(() => { if (historyIndexRequest === entry) historyIndexRequest = undefined; });
+        return entry.task;
+      }
+      async function applyHistoryTarget(pinnedDate, previousPin) {
+        if (pinnedDate !== previousPin) {
+          generation++; controller?.abort(); discardPalette(); lastCheck = 0; lastDay = ''; discardParallaxPrefetch();
+          settings = core.normalizeSettings({ ...settings, pinnedDate });
+          save();
+          publish({ settings, followsDefault, defaultNotice: '', issue: '' });
+          syncTokens(); syncMode();
+        }
+        // The previous photo stays visible until the chosen day's image is decoded; only then does it replace the
+        // wallpaper. On failure the previous photo stays and the previous pin is restored.
+        try {
+          await refresh({ force: true });
+          if (!alive) return;
+          const applied = !state.issue && (pinnedDate ? state.meta?.date === pinnedDate : state.meta?.market === settings.market && (state.meta?.resolution || '1080p') === settings.resolution);
+          if (!applied && pinnedDate !== previousPin && settings.pinnedDate === pinnedDate) {
+            settings = core.normalizeSettings({ ...settings, pinnedDate: previousPin });
+            save();
+            publish({ settings });
+          }
+        } catch { /* refresh() reports failures through state.issue. */ }
+      }
+      async function browseHistory(direction) {
+        if (!alive || !settings.enabled || settings.market === 'nasa' || state.historyBusy || state.busy) return;
+        const market = settings.market, resolution = settings.resolution, key = `${market}:${resolution}`;
+        const requestId = ++historyRequestId;
+        publish({ historyBusy: true, historyIssue: '' });
+        try {
+          await loadHistoryIndex();
+          if (!alive || requestId !== historyRequestId || state.busy) return;
+          const index = state.historyIndex;
+          if (!index || index.key !== key) throw new Error('History index unavailable');
+          const dates = index.days, position = dates.indexOf(historyAnchor());
+          let targetIndex;
+          if (direction === 'newer') {
+            if (position <= 0) return;
+            targetIndex = position - 1;
+          } else {
+            targetIndex = position < 0 ? 0 : position + 1;
+            if (targetIndex >= dates.length) return;
+          }
+          const target = dates[targetIndex];
+          // The newest archived day is what the live daily endpoint serves, so choosing it clears the pin.
+          const previousPin = settings.pinnedDate;
+          const pinnedDate = target === dates[0] ? '' : target;
+          await applyHistoryTarget(pinnedDate, previousPin);
+        } catch {
+          if (alive && requestId === historyRequestId) publish({ historyIssue: 'historyFetchFailed' });
+        } finally {
+          if (alive && requestId === historyRequestId) publish({ historyBusy: false });
+        }
+      }
       function tick() {
         syncMode();
         updateWindowLight?.();
-        if (settings.enabled && (core.localDate() !== lastDay || state.meta?.market !== settings.market || (state.meta?.resolution || '1080p') !== settings.resolution || ['fetchFailed', 'firstFetchFailed', 'sourceFailed', 'stale'].includes(state.issue) || Date.now() - lastCheck >= 3600000) && Date.now() - lastCheck >= 60000) void refresh();
+        // A pinned day stays until the user steps forward to the latest archive day (or the pin expires).
+        if (settings.enabled && !settings.pinnedDate && (core.localDate() !== lastDay || state.meta?.market !== settings.market || (state.meta?.resolution || '1080p') !== settings.resolution || ['fetchFailed', 'firstFetchFailed', 'sourceFailed', 'stale'].includes(state.issue) || Date.now() - lastCheck >= 3600000) && Date.now() - lastCheck >= 60000) void refresh();
       }
       ctx.on('theme/change', snapshot => {
         publish({ scheme: snapshot.active.colorScheme });
@@ -314,6 +423,12 @@ export function createPlugin(React, core, dictionaries, createAppearanceControll
 .bdt-photo-heading{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px}.bdt-photo-heading strong{min-width:0;font-size:14px}.bdt-photo-date{white-space:nowrap}.bdt-photo-details{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:5px}.bdt-page .bdt-photo-caption a{min-width:0;color:inherit;text-underline-offset:2px}.bdt-photo-caption .bdt-swatches{flex-shrink:0;margin:0;gap:6px}.bdt-photo-caption .bdt-swatch{width:20px;height:20px;border-color:color-mix(in srgb,var(--dsw-alias-tooltip-label) 55%,transparent)}
 .bdt-page .bdt-photo-refresh{position:absolute;top:12px;inset-inline-end:12px;display:flex;align-items:center;justify-content:center;width:44px;height:44px;min-height:44px;padding:0;border-radius:50%;border:1px solid color-mix(in srgb,var(--dsw-alias-tooltip-label) 55%,transparent);background:color-mix(in srgb,var(--dsw-alias-tooltip-bg) 86%,transparent);color:var(--dsw-alias-tooltip-label)}.bdt-photo-refresh svg{width:20px;height:20px}.bdt-page .bdt-photo-refresh:disabled{cursor:not-allowed}.bdt-page .bdt-photo-refresh[aria-busy=true]{cursor:wait}.bdt-page .bdt-photo-refresh:focus-visible{outline-color:var(--dsw-alias-tooltip-label);box-shadow:0 0 0 5px var(--dsw-alias-tooltip-bg)}.bdt-photo-refresh[aria-busy=true] svg{animation:bdt-refresh-spin 1s linear infinite}.bdt-photo-status{display:block;margin:8px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px}
 @keyframes bdt-refresh-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.bdt-photo-refresh[aria-busy=true] svg{animation:none}}
+.bdt-page .bdt-photo-nav{position:absolute;top:50%;z-index:2;display:flex;align-items:center;justify-content:center;width:44px;height:44px;min-height:44px;padding:0;border-radius:50%;border:1px solid color-mix(in srgb,var(--dsw-alias-tooltip-label) 55%,transparent);background:color-mix(in srgb,var(--dsw-alias-tooltip-bg) 72%,transparent);color:var(--dsw-alias-tooltip-label);transform:translateY(-50%);transition:background .15s ease,opacity .15s ease}
+.bdt-page .bdt-photo-prev{inset-inline-start:12px}.bdt-page .bdt-photo-next{inset-inline-end:12px}
+.bdt-photo-nav svg{width:20px;height:20px;display:block}
+.bdt-page .bdt-photo-nav:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-tooltip-bg) 94%,transparent)}
+.bdt-page .bdt-photo-nav:disabled{cursor:not-allowed;opacity:.4}
+.bdt-page .bdt-photo-nav:focus-visible{outline-color:var(--dsw-alias-tooltip-label);box-shadow:0 0 0 5px var(--dsw-alias-tooltip-bg)}
 .bdt-palette-group{min-width:0;padding:12px 0;margin:0;border:0}.bdt-palette-group legend{padding:0;font:inherit}
 .bdt-palette-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:12px;margin-top:12px}
 .bdt-palette-option{display:block;position:relative;min-width:0}.bdt-palette-choice{position:absolute;inset-inline-start:12px;top:12px;width:1px;height:1px;opacity:0;margin:0}
@@ -554,25 +669,45 @@ html[data-bdt-parallax-active] [data-bdt-sidebar-image]{background-image:none!im
         // must not recalculate all ten paired palettes or fetch another image.
         const palettes = React.useMemo(() => core.PALETTE_MODES.map(mode => ({ mode, tokens: core.makeTokens(s.accent, prefs.strength, mode, prefs.textColorMode, { pureBlackDark: prefs.pureBlackDark, systemTweaks: prefs.systemTweaks }) })), [s.accent, prefs.strength, prefs.textColorMode, prefs.pureBlackDark, prefs.systemTweaks]);
         const paletteGroup = React.useId();
-        const isNasa = s.meta?.market === 'nasa';
-        const copyrightUrl = typeof s.meta?.copyrightUrl === 'string'
-          && (isNasa ? /^https:\/\/www\.nasa\.gov\// : /^https:\/\/(?:www|cn)\.bing\.com\//).test(s.meta.copyrightUrl)
-          ? s.meta.copyrightUrl
-          : (isNasa ? 'https://www.nasa.gov/image-of-the-day/' : 'https://www.bing.com/');
+        // Prefetch the archive window once so the navigation arrows know their bounds.
+        React.useEffect(() => {
+          if (prefs.enabled && prefs.market !== 'nasa') void loadHistoryIndex();
+        }, [prefs.enabled, prefs.market, prefs.resolution, s.meta?.date, s.historyIndex]);
+        const historyAvailable = prefs.market !== 'nasa';
+        const shownMeta = s.meta;
+        const shownUrl = s.url;
+        const shownIsNasa = shownMeta?.market === 'nasa';
+        const copyrightUrl = typeof shownMeta?.copyrightUrl === 'string'
+          && (shownIsNasa ? /^https:\/\/www\.nasa\.gov\// : /^https:\/\/(?:www|cn)\.bing\.com\//).test(shownMeta.copyrightUrl)
+          ? shownMeta.copyrightUrl
+          : (shownIsNasa ? 'https://www.nasa.gov/image-of-the-day/' : 'https://www.bing.com/');
+        const historyIndex = s.historyIndex?.key === historyKey() ? s.historyIndex : null;
+        const historyDates = historyIndex?.days || [];
+        const historyPosition = historyDates.indexOf(historyAnchor());
+        const canBrowseOlder = historyAvailable && prefs.enabled && !s.busy && !s.historyBusy && (historyPosition >= 0 ? historyPosition < historyDates.length - 1 : !historyIndex || historyDates.length > 0);
+        const canBrowseNewer = historyAvailable && prefs.enabled && !s.busy && !s.historyBusy && historyPosition > 0;
+        const navButton = (direction, enabled) => h('button', {
+          className: `bdt-photo-nav bdt-photo-${direction === 'older' ? 'prev' : 'next'}`, type: 'button', disabled: !enabled,
+          'aria-label': t(direction === 'older' ? 'historyPrev' : 'historyNext'), title: t(direction === 'older' ? 'historyPrev' : 'historyNext'),
+          onClick: () => void browseHistory(direction),
+        }, h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: false },
+          h('path', { d: direction === 'older' ? 'M15 5l-7 7 7 7' : 'M9 5l7 7-7 7' })));
         return h('section', { className: 'bdt-page', 'aria-label': t('title') },
           h('style', null, css), h('h2', null, t('title')),
           h('figure', { className: 'bdt-photo' },
-            s.url ? h('div', { className: 'bdt-preview' },
-              h('img', { className: 'bdt-preview-image', src: s.url, alt: s.meta?.title || t('preview') }))
+            shownUrl ? h('div', { className: 'bdt-preview' },
+              h('img', { className: 'bdt-preview-image', src: shownUrl, alt: shownMeta?.title || t('preview') }))
               : h('div', { className: 'bdt-preview', role: 'img', 'aria-label': t('preview') }),
-            s.meta && h('figcaption', { className: 'bdt-photo-caption' },
-              h('div', { className: 'bdt-photo-heading' }, h('strong', null, s.meta.title || t('preview')), h('span', { className: 'bdt-photo-date' }, `${s.meta.date} · ${t(`market.${s.meta.market}`)}`)),
-              h('div', { className: 'bdt-photo-details' }, h('a', { href: copyrightUrl, target: '_blank', rel: 'noopener noreferrer' }, s.meta.copyright || t(isNasa ? 'source.nasa' : 'source')),
+            shownMeta && h('figcaption', { className: 'bdt-photo-caption' },
+              h('div', { className: 'bdt-photo-heading' }, h('strong', null, shownMeta.title || t('preview')), h('span', { className: 'bdt-photo-date' }, `${shownMeta.date} · ${t(`market.${shownMeta.market}`)}`)),
+              h('div', { className: 'bdt-photo-details' }, h('a', { href: copyrightUrl, target: '_blank', rel: 'noopener noreferrer' }, shownMeta.copyright || t(shownIsNasa ? 'source.nasa' : 'source')),
                 prefs.dynamic && h('div', { className: 'bdt-swatches', 'aria-label': t('palette') }, ...['light', 'dark'].map(mode => h('span', { key: mode, className: 'bdt-swatch', title: t(mode), style: { backgroundColor: tokens['--dsw-alias-brand-primary'][mode] } }))))),
-            h('button', { className: 'bdt-photo-refresh', type: 'button', disabled: s.busy || !prefs.enabled, 'aria-label': t('refresh'), title: t('refresh'), 'aria-busy': s.busy, onClick: () => refresh({ force: true }) },
+            historyAvailable && navButton('older', canBrowseOlder),
+            historyAvailable && navButton('newer', canBrowseNewer),
+            h('button', { className: 'bdt-photo-refresh', type: 'button', disabled: s.busy || s.historyBusy || !prefs.enabled, 'aria-label': t('refresh'), title: t('refresh'), 'aria-busy': s.busy, onClick: () => refresh({ force: true }) },
               h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: false },
                 h('path', { d: 'M3 12a9 9 0 0 1 15.36-6.36L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.36 6.36L3 16M8 16H3v5' })))),
-          h('span', { className: 'bdt-photo-status', role: 'status', 'aria-live': 'polite' }, !prefs.enabled ? t('paused') : s.busy ? t('loading') : s.issue ? t(s.issue) : t(s.meta ? (s.meta.resolution || '1080p') !== prefs.resolution ? 'sourceFailed' : s.meta.market === prefs.market ? 'ready' : 'sourceFailed' : 'waiting')),
+          h('span', { className: 'bdt-photo-status', role: 'status', 'aria-live': 'polite' }, !prefs.enabled ? t('paused') : s.historyBusy ? t('historyLoading') : s.historyIssue ? t(s.historyIssue) : s.busy ? t('loading') : s.issue ? t(s.issue) : t(s.meta ? (s.meta.resolution || '1080p') !== prefs.resolution ? 'sourceFailed' : s.meta.market === prefs.market ? 'ready' : 'sourceFailed' : 'waiting')),
           h('div', { className: 'bdt-row' },
             h('span', null, t(s.followsDefault ? 'followingDefault' : 'deviceSettings')),
             h('div', { className: 'bdt-control' },
@@ -688,7 +823,7 @@ html[data-bdt-parallax-active] [data-bdt-sidebar-image]{background-image:none!im
         else start();
         return () => {
           stopReducedMotionListener();
-          weather.dispose(); alive = false; generation++; clearInterval(timer); controller?.abort(); discardPalette(); discardParallaxPrefetch();
+          weather.dispose(); alive = false; generation++; clearInterval(timer); controller?.abort(); stopHistoryRequest(); discardPalette(); discardParallaxPrefetch();
           mountedParallax?.controller.dispose();
           mountedParallax = undefined;
           document.removeEventListener('visibilitychange', wake); window.removeEventListener('online', online); window.removeEventListener('storage', storage);

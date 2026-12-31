@@ -9,6 +9,7 @@ Daily Bing wallpapers, image-derived theme colours, and automatic light/dark app
 ## Features
 
 - Daily wallpapers from China, International (Bing), or NASA in 1080p, 2K, or 4K. Wallpapers refresh automatically or on demand and include the photo title, date, and credits or source link.
+- Use the arrows on either side of the preview to step to an earlier Bing wallpaper. The chosen day is applied immediately, and stepping back to the newest archived day resumes daily updates.
 - Wallpaper colours carry through to the interface, syntax highlighting, and diffs. Choose from ten palette styles with light and dark previews, high-contrast text, and a pure black dark mode.
 - Light and dark appearance can follow the system, DSH, or a schedule, or stay fixed.
 - Adjust wallpaper visibility and apply blur, frosted glass, blue tint, grayscale, or dimming. Each sidebar can use the wallpaper or a solid theme colour, with its own visibility, filter, and tint.

@@ -137,6 +137,11 @@
   "firstFetchFailed": "Wallpaper could not be loaded. Check your connection and retry.",
   "fetchFailed": "Update failed. The previous wallpaper is kept; check your connection and retry.",
   "stale": "Wallpaper source is unavailable. Showing the last successful wallpaper.",
+  "historyPrev": "Previous day's wallpaper",
+  "historyNext": "Next day's wallpaper",
+  "historyLoading": "Loading archived wallpaper…",
+  "historyFetchFailed": "Could not load that archived wallpaper. Check your connection and retry.",
+  "historyExpired": "That day is no longer in Bing's archive. Showing the latest wallpaper instead.",
   "sameTime": "Light and dark times must be different.",
   "storageFailed": "These controls could not be saved in this browser."
 }

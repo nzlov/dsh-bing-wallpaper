@@ -392,10 +392,14 @@ test('photo overlay keeps metadata and one accessible top-right refresh action',
   const source = await read('src/client/client-main.js');
   const figure = source.slice(source.indexOf("h('figure', { className: 'bdt-photo'"), source.indexOf("h('span', { className: 'bdt-photo-status'"));
   for (const part of ["h('figcaption'", 'bdt-photo-heading', 'bdt-photo-date', 'bdt-photo-details', 'copyrightUrl', 'bdt-swatches', 'bdt-photo-refresh']) assert.ok(figure.includes(part), part);
-  assert.match(figure, /s\.meta\.title \|\| t\('preview'\)/);
-  assert.match(figure, /t\(`market\.\$\{s\.meta\.market\}`\)/);
+  assert.match(figure, /shownMeta\.title \|\| t\('preview'\)/);
+  assert.match(figure, /t\(`market\.\$\{shownMeta\.market\}`\)/);
   assert.match(figure, /target: '_blank', rel: 'noopener noreferrer'/);
-  assert.match(figure, /disabled: s\.busy \|\| !prefs\.enabled, 'aria-label': t\('refresh'\), title: t\('refresh'\), 'aria-busy': s\.busy, onClick: \(\) => refresh\(\{ force: true \}\)/);
+  assert.match(figure, /disabled: s\.busy \|\| s\.historyBusy \|\| !prefs\.enabled, 'aria-label': t\('refresh'\), title: t\('refresh'\), 'aria-busy': s\.busy, onClick: \(\) => refresh\(\{ force: true \}\)/);
+  assert.match(figure, /historyAvailable && navButton\('older', canBrowseOlder\)/);
+  assert.match(figure, /historyAvailable && navButton\('newer', canBrowseNewer\)/);
+  assert.match(source, /className: `bdt-photo-nav bdt-photo-\$\{direction === 'older' \? 'prev' : 'next'\}`/);
+  assert.match(source, /aria-label': t\(direction === 'older' \? 'historyPrev' : 'historyNext'\)/);
   assert.match(figure, /h\('svg', [^\n]+'aria-hidden': true, focusable: false/);
   assert.equal((source.match(/onClick: \(\) => refresh\(\{ force: true \}\)/g) || []).length, 1);
   assert.match(source, /\.bdt-photo-caption\{[^}]*position:absolute[^}]+overflow:auto[^}]+background:linear-gradient\(to bottom,transparent/);
@@ -445,10 +449,12 @@ test('market selection, feedback and refresh labels use matching bilingual dicti
 test('source changes cancel obsolete work and cannot reuse or mislabel another market cache', async () => {
   const source = await read('src/client/client-main.js');
   assert.match(source, /sourceChanged = next\.market !== settings\.market/);
-  assert.match(source, /if \(sourceChanged\) \{[^}]+generation\+\+; controller\?\.abort\(\); discardPalette\(\); lastCheck = 0; lastDay = '';/);
-  assert.match(source, /else if \(!wasEnabled \|\| sourceChanged\) void refresh\(\)/);
+  assert.match(source, /const pinnedChanged = next\.pinnedDate !== settings\.pinnedDate/);
+  assert.match(source, /if \(sourceChanged \|\| pinnedChanged\) \{[^}]+generation\+\+; controller\?\.abort\(\); discardPalette\(\); lastCheck = 0; lastDay = '';/);
+  assert.match(source, /else if \(!wasEnabled \|\| sourceChanged \|\| pinnedChanged\) void refresh\(\)/);
   assert.match(source, /const current = generation, market = settings\.market/);
-  assert.match(source, /api\/daily\?market=\$\{market\}/);
+  assert.match(source, /\/bing-daily-theme\/api\/daily\?\$\{params\}&deferPalette=1/);
+  assert.match(source, /\/bing-daily-theme\/api\/archive\?\$\{params\}&date=\$\{pinnedDate\}&deferPalette=1/);
   assert.match(source, /meta\.market !== market/);
   assert.match(source, /if \(!alive \|\| current !== generation\)/);
   assert.match(source, /const photoSource = state\.meta \?\? startupWallpaper/);

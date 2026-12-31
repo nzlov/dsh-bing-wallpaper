@@ -1,11 +1,13 @@
 // Intentionally dependency-free: each source uses only its fixed HTTPS origin.
 import { createHash } from 'node:crypto'
+import { isArchiveDate } from '../shared/archive-date.js'
 
 export const MARKET = 'zh-CN'
 export const RESOLUTION = '1080p'
 export const RESOLUTIONS = Object.freeze(['1080p', '2k', '4k'])
 export const MARKETS = Object.freeze(['zh-CN', 'en-US', 'nasa'])
 export const DAILY_PATH = '/bing-daily-theme/api/daily'
+export const ARCHIVE_PATH = '/bing-daily-theme/api/archive'
 export const IMAGE_PATH = '/bing-daily-theme/api/image'
 export const PALETTE_PATH = '/bing-daily-theme/api/palette'
 export const DEPTH_PATH = '/bing-daily-theme/api/depth'
@@ -19,6 +21,8 @@ const BING_ORIGINS = new Map([
 const NASA_WIDTHS = Object.freeze({ '1080p': 1920, '2k': 2560, '4k': 3840 })
 const NASA_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
 const HTML_ENTITIES = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>' }
+// Bing keeps a short rolling window of previous daily images in its archive feed.
+const BING_ARCHIVE_DAYS = 8
 
 export function isBingMarket(market) {
   return BING_ORIGINS.has(market) || market === 'nasa'
@@ -109,12 +113,8 @@ function parseDate(value) {
   return date
 }
 
-function parseArchive(bytes, market, resolution = RESOLUTION) {
+function parseArchiveImage(image, market, resolution = RESOLUTION) {
   const origin = BING_ORIGINS.get(market)
-  let image
-  try { image = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)).images?.[0] } catch {
-    throw new BingSourceError('Invalid Bing archive JSON')
-  }
   if (!image || typeof image.url !== 'string' || image.url.length > 2048) {
     throw new BingSourceError('Missing Bing image')
   }
@@ -148,6 +148,33 @@ function parseArchive(bytes, market, resolution = RESOLUTION) {
       ...(resolution !== RESOLUTION ? { resolution } : {}),
     },
   }
+}
+
+function parseArchive(bytes, market, resolution = RESOLUTION) {
+  let image
+  try { image = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)).images?.[0] } catch {
+    throw new BingSourceError('Invalid Bing archive JSON')
+  }
+  return parseArchiveImage(image, market, resolution)
+}
+
+function parseArchiveList(bytes, market, resolution = RESOLUTION) {
+  let images
+  try { images = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)).images } catch {
+    throw new BingSourceError('Invalid Bing archive JSON')
+  }
+  if (!Array.isArray(images) || images.length === 0) throw new BingSourceError('Invalid Bing archive JSON')
+  const days = []
+  const seen = new Set()
+  for (const image of images.slice(0, BING_ARCHIVE_DAYS)) {
+    let record
+    try { record = parseArchiveImage(image, market, resolution) } catch { continue }
+    if (seen.has(record.metadata.date)) continue
+    seen.add(record.metadata.date)
+    days.push(record)
+  }
+  if (!days.length) throw new BingSourceError('Invalid Bing archive JSON')
+  return days.sort((left, right) => right.metadata.date.localeCompare(left.metadata.date))
 }
 
 function parseNasaImageCandidate(raw, resolution) {
@@ -256,6 +283,7 @@ export function createBingSource({
   imageMaxBytes = 16 * 1024 * 1024,
   refreshMs = 60 * 60 * 1000,
   retryMs = 60 * 1000,
+  archiveTtlMs = 5 * 60 * 1000,
   analyzeImage,
 } = {}) {
   let disposed = false
@@ -271,6 +299,7 @@ export function createBingSource({
         stale: false,
         pending: undefined,
         images: new Map(),
+        archive: { fetchedAt: 0, version: 0, days: [], pending: undefined, missing: new Set(), images: new Map() },
       })
     }
   }
@@ -348,6 +377,38 @@ export function createBingSource({
     state.nextCheck = now() + refreshMs
   }
 
+  // Daily refreshes keep their small rolling pair; browsed archive days have their own cache.
+  function cachedImage(state, id) {
+    return state.images.get(id) ?? state.archive.images.get(id)
+  }
+
+  function publishArchiveImage(state, id, image) {
+    if (disposed) throw new BingSourceError('Bing source disposed')
+    const images = state.archive.images
+    images.delete(id)
+    images.set(id, image)
+    while (images.size > BING_ARCHIVE_DAYS) images.delete(images.keys().next().value)
+  }
+
+  async function loadArchive(market, resolution, state, { force = false } = {}) {
+    const archive = state.archive
+    if (!force && archive.days.length && now() < archive.fetchedAt + archiveTtlMs) return archive.days
+    if (!archive.pending) {
+      const origin = BING_ORIGINS.get(market)
+      const archiveUrl = `${origin}/HPImageArchive.aspx?format=js&idx=0&n=${BING_ARCHIVE_DAYS}&mkt=${market}`
+      archive.pending = (async () => {
+        const days = parseArchiveList(await download(archiveUrl, 'metadata'), market, resolution)
+        if (disposed) throw new BingSourceError('Bing source disposed')
+        archive.days = days
+        archive.fetchedAt = now()
+        archive.version++
+        archive.missing.clear()
+        return days
+      })().finally(() => { archive.pending = undefined })
+    }
+    return archive.pending
+  }
+
   async function refreshNasa(resolution, state) {
     try {
       const date = new Date(now()).toISOString().slice(0, 10)
@@ -399,7 +460,7 @@ export function createBingSource({
     try {
       const archiveUrl = `${origin}/HPImageArchive.aspx?format=js&idx=0&n=1&mkt=${market}`
       const record = parseArchive(await download(archiveUrl, 'metadata'), market, resolution)
-      const reusedImage = state.images.get(record.id)
+      const reusedImage = cachedImage(state, record.id)
       let image = reusedImage
       if (!image) {
         // Archive URLs only admit an ID; construct only fixed Bing resolution URLs.
@@ -442,10 +503,58 @@ export function createBingSource({
         ...(stale ? { stale: true } : {}),
       }
     },
+    async archive(market = MARKET, resolution = RESOLUTION, { date, deferPalette = false, force = false } = {}) {
+      if (disposed) throw new BingSourceError('Bing source disposed')
+      if (!isBingMarket(market)) throw new BingSourceError('Unsupported Bing market')
+      if (!isBingResolution(resolution)) throw new BingSourceError('Unsupported Bing resolution')
+      if (!BING_ORIGINS.has(market)) throw new BingSourceError('Bing archive is unavailable for this market')
+      const state = states.get(`${market}:${resolution}`)
+      const archive = state.archive
+      if (date === undefined) {
+        const days = await loadArchive(market, resolution, state, { force })
+        if (disposed) throw new BingSourceError('Bing source disposed')
+        return {
+          market,
+          ...(resolution !== RESOLUTION ? { resolution } : {}),
+          days: days.map(record => record.metadata),
+        }
+      }
+      if (!isArchiveDate(date)) throw new BingSourceError('Invalid archive date')
+      const versionBefore = archive.version
+      let days = await loadArchive(market, resolution, state, { force })
+      let record = days.find(candidate => candidate.metadata.date === date)
+      if (!record && !archive.missing.has(date) && archive.version === versionBefore) {
+        // The cached window may have rolled over; refresh it once before reporting a gap.
+        days = await loadArchive(market, resolution, state, { force: true })
+        record = days.find(candidate => candidate.metadata.date === date)
+      }
+      if (!record) {
+        archive.missing.add(date)
+        const error = new BingSourceError('Bing archive has no image for that date')
+        error.code = 'ARCHIVE_DATE_UNAVAILABLE'
+        throw error
+      }
+      let image = cachedImage(state, record.id)
+      if (!image) {
+        // Archive metadata only contributes an admitted ID; the upstream URL is fixed here.
+        const bytes = await download(upstreamImageUrl(BING_ORIGINS.get(market), record.id, resolution), 'image')
+        if (disposed) throw new BingSourceError('Bing source disposed')
+        image = { bytes, contentType: 'image/jpeg' }
+        attachAnalysis(image)
+        publishArchiveImage(state, record.id, image)
+      }
+      if (disposed) throw new BingSourceError('Bing source disposed')
+      const analysis = deferPalette ? image.analysis : await (image.analysisPending ?? image.analysis)
+      if (disposed) throw new BingSourceError('Bing source disposed')
+      return {
+        ...record.metadata, ...analysis,
+        ...(deferPalette && image.analysisPending ? { palettePending: true } : {}),
+      }
+    },
     image(id, market = MARKET, resolution = RESOLUTION) {
       if (disposed || !isBingMarket(market) || !isBingResolution(resolution) || !isWallpaperImageId(id, market)) return undefined
       // Even syntactically valid IDs must have been admitted for this market and resolution.
-      return states.get(`${market}:${resolution}`).images.get(id)
+      return cachedImage(states.get(`${market}:${resolution}`), id)
     },
     dispose() {
       disposed = true
@@ -454,6 +563,9 @@ export function createBingSource({
       controllers.clear()
       for (const state of states.values()) {
         state.images.clear()
+        state.archive.images.clear()
+        state.archive.days = []
+        state.archive.missing.clear()
         state.snapshot = undefined
       }
     },
